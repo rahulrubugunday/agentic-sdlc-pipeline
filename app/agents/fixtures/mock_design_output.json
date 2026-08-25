@@ -1,0 +1,23 @@
+{
+  "approach": "Implement a cached profile embedding mechanism in tools/scorer.py using module-level state (storing cached profile text/embedding along with file modification time or content hash, such as os.path.getmtime), so that profile embeddings are computed once and reused across subsequent score_jobs calls unless data/profile.txt has been modified. Job embeddings will continue to be computed fresh per job on every run. Update README.md to remove the known limitation entry stating that the candidate profile embedding is recomputed on every call.",
+  "file_changes": [
+    {
+      "path": "tools/scorer.py",
+      "change_description": "Add module-level cache variables for the profile embedding and profile modification time (mtime), check if data/profile.txt mtime has changed during score_jobs, recompute and update cache if changed or not yet cached, and reuse the cached embedding otherwise."
+    },
+    {
+      "path": "README.md",
+      "change_description": "Remove the bullet point under 'Known limitations' that mentions 'The candidate profile embedding is recomputed on every call rather than cached.'"
+    }
+  ],
+  "alternatives_considered": [
+    {
+      "approach": "Using a file content hash (e.g. MD5/SHA256) instead of modification time (mtime) for change detection.",
+      "rejected_because": "Reading and hashing the file on every score_jobs call introduces unnecessary disk I/O, whereas checking file modification time via os.path.getmtime is fast, lightweight, and standard for file-based caching."
+    }
+  ],
+  "risks_and_tradeoffs": [
+    "Relying on file modification time (mtime) can theoretically fail if a file is updated with an older timestamp or touched without content changes, but this is negligible for local development profile files and standard practice."
+  ],
+  "constraint_check": "This approach introduces no new architecture, frameworks, or restructuring, using standard library functions (os.path.getmtime) and simple module-level variables consistent with the existing lazy singleton pattern in tools/scorer.py."
+}
