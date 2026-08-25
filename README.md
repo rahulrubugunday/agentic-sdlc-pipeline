@@ -18,15 +18,17 @@ decision, every test result, is inspectable after the fact.
 
 ```mermaid
 flowchart TD
-    issue["GitHub issue labeled agent-ready"] --> webhook["/webhook/github"]
+    issue["GitHub issue labeled agent-ready"] --> webhook["POST /webhook/github"]
     webhook --> ctx["Context Agent"]
     ctx --> req["Requirements Agent"]
     req --> design["Design Agent"]
     design --> code["Code Agent"]
-    code -- own unit tests fail --> code
-    code --> test["Test Agent"]
-    test -- broken test file --> test
-    test --> review["Review Agent"]
+    code --> sandboxCheck{"Own unit tests pass?"}
+    sandboxCheck -- "no, regenerate" --> code
+    sandboxCheck -- yes --> test["Test Agent"]
+    test --> healCheck{"Test files run cleanly?"}
+    healCheck -- "no, fix the test file" --> test
+    healCheck -- yes --> review["Review Agent"]
     review -- REQUEST_CHANGES --> code
     review -- APPROVE --> doc["Documentor Agent"]
     doc --> deploy["Deploy Agent"]
@@ -65,7 +67,7 @@ Three feedback loops keep this from being a straight line:
   Agents) and branch/commit/PR creation (Deploy Agent), instead of custom
   GitHub API integration.
 
-**Designed for, not yet deployed** (see Status below):
+**Designed for, not yet deployed** (see Roadmap below):
 - **Cloud Run** — the intended host, scales to zero, gives a public
   HTTPS endpoint for the webhook. A `Dockerfile` is ready.
 - **Firestore (Native mode)** — the intended shared state store for run
@@ -77,21 +79,21 @@ The full pipeline is built and has run end to end against a real GitHub
 issue, producing a real, reviewed, documented pull request:
 [rahulrubugunday/sdlc-agent-demo#9](https://github.com/rahulrubugunday/sdlc-agent-demo/pull/9).
 
-What's still open:
-- **No live GCP project yet.** The hackathon's $150 credit coupon was
-  rejected on first application and has been resubmitted. Until it
-  lands, run state is kept in a local JSON file store
-  (`app/pipeline/run_store.py`) with the same read/write interface
-  Firestore would have, and nothing is deployed to Cloud Run.
-- **Gemini Pro tiering not wired in.** The plan is Pro for Design and
-  Review Agent specifically (stronger reasoning for architectural
-  tradeoffs and catching subtle bugs), Flash for everything else. Right
-  now every agent defaults to the same Flash-Lite model; the per-agent
-  override exists but nothing currently sets it.
-- **Execution sandbox is a subprocess, not an isolated Cloud Run job.**
-  Deliberate scope cut for the timeline, `app/sandbox/executor.py`
-  exposes `execute(files, tests) -> results` as the swap point so this
-  can move to a real isolated job later without touching callers.
+## Roadmap
+
+- **Deploy to Cloud Run with Firestore as the shared run store.**
+  Currently runs locally with a JSON file store
+  (`app/pipeline/run_store.py`) behind the same read/write interface
+  Firestore would have, so swapping it in later won't touch callers.
+  `Dockerfile` is already in place for the Cloud Run side.
+- **Cost-tiered model selection.** Gemini Pro for Design and Review
+  Agent specifically, where stronger reasoning matters most
+  (architectural tradeoffs, catching subtle bugs), Flash everywhere else.
+  Each agent's model is already overridable per agent through an env var.
+- **Isolated per-run execution sandbox.** Move Code and Test Agent's
+  sandbox execution from a local subprocess to a dedicated Cloud Run job
+  per run. `app/sandbox/executor.py` exposes `execute(files, tests) ->
+  results` as the swap point.
 
 ## Running locally
 
