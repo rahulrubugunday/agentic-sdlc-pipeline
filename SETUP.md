@@ -1,73 +1,62 @@
-# Phase 1 Setup
+# Setup
 
-Run these commands in order. Each step must succeed before moving to the next.
+Everything below runs entirely locally, no GCP project required. GCP
+(Firestore, Cloud Run) is a later, optional step, see the bottom of this
+file.
 
-## 1. GCP project
+## Prerequisites
 
-```bash
-# Create the project (pick a unique ID, e.g. sdlc-agent-YOURNAME)
-gcloud projects create YOUR_PROJECT_ID --name="SDLC Agent"
+- Python 3.10+
+- Docker, running (the GitHub MCP server runs as a container)
+- A Gemini API key: https://aistudio.google.com (free tier)
+- A GitHub Personal Access Token with `repo` scope, for whichever repo
+  you want the pipeline to act on
 
-# Set it as the active project
-gcloud config set project YOUR_PROJECT_ID
-
-# Link a billing account (required for Cloud Run and Firestore)
-# List your billing accounts first:
-gcloud billing accounts list
-# Then link:
-gcloud billing projects link YOUR_PROJECT_ID --billing-account=YOUR_BILLING_ACCOUNT_ID
-```
-
-## 2. Enable required APIs
-
-```bash
-gcloud services enable \
-  run.googleapis.com \
-  firestore.googleapis.com \
-  cloudbuild.googleapis.com \
-  secretmanager.googleapis.com
-```
-
-## 3. Create Firestore (Native mode)
-
-```bash
-gcloud firestore databases create --location=us-east1
-```
-
-Verify in the Cloud Console: Firestore > Data > you should see an empty database.
-
-## 4. Generate webhook secret
-
-```bash
-python3 -c "import secrets; print(secrets.token_hex(32))"
-```
-
-Copy the output. This is your `GITHUB_WEBHOOK_SECRET`.
-
-## 5. Create local .env
-
-```bash
-cp .env.example .env
-# Edit .env and fill in:
-#   GITHUB_WEBHOOK_SECRET=<value from step 4>
-#   GOOGLE_CLOUD_PROJECT=YOUR_PROJECT_ID
-```
-
-## 6. Test locally
+## 1. Install and configure
 
 ```bash
 pip install -r requirements.txt
-
-uvicorn app.main:app --reload --port 8080
-# Visit http://localhost:8080/healthz — should return {"status":"ok"}
+./scripts/setup.sh
 ```
 
-In a second terminal, send a test webhook payload:
+`scripts/setup.sh` creates `.env` and `.github-mcp.env` from their
+templates and generates a webhook secret for you. It will tell you which
+two values still need filling in by hand:
+
+- `.env` → `GOOGLE_API_KEY` (from aistudio.google.com)
+- `.github-mcp.env` → `GITHUB_PERSONAL_ACCESS_TOKEN`
+
+(You can do this by hand instead: `cp .env.example .env`, `cp
+.github-mcp.env.example .github-mcp.env`, generate a secret with
+`python3 -c "import secrets; print(secrets.token_hex(32))"`.)
+
+## 2. Start the server
 
 ```bash
-SECRET=<your_webhook_secret>
-PAYLOAD='{"action":"labeled","label":{"name":"agent-ready"},"issue":{"number":1,"title":"Test issue","body":"body","html_url":"https://github.com/test/repo/issues/1"},"repository":{"full_name":"test/repo","clone_url":"https://github.com/test/repo.git"}}'
+uvicorn app.main:app --reload --port 8080
+```
 
+- `http://localhost:8080/healthz` → `{"status":"ok"}`
+- `http://localhost:8080/dashboard` → live view of every pipeline run,
+  Jenkins-style stage tracker per run. Empty until you run something.
+
+## 3. Run the pipeline against a real issue, no webhook needed
+
+Fastest way to see all 8 agents run end to end:
+
+```bash
+python3 -m app.pipeline.run_full_pipeline --repo owner/repo --issue N
+```
+
+Open `/dashboard` in a browser while this runs, it polls every 3s and
+picks up progress live, since the CLI script and the server both read
+the same local run store.
+
+## 4. Test the webhook path locally, simulating a real GitHub delivery
+
+```bash
+SECRET=<your GITHUB_WEBHOOK_SECRET from .env>
+PAYLOAD='{"action":"labeled","label":{"name":"agent-ready"},"issue":{"number":1,"title":"Test issue","body":"body","html_url":"https://github.com/test/repo/issues/1"},"repository":{"full_name":"test/repo","clone_url":"https://github.com/test/repo.git"}}'
 SIG=$(echo -n "$PAYLOAD" | openssl dgst -sha256 -hmac "$SECRET" | awk '{print "sha256="$2}')
 
 curl -X POST http://localhost:8080/webhook/github \
@@ -77,67 +66,90 @@ curl -X POST http://localhost:8080/webhook/github \
   -d "$PAYLOAD"
 ```
 
-Expected response: `{"run_id":"...","status":"queued"}`
+Expected: `{"run_id":"...","status":"queued"}`, and a new run showing up
+on `/dashboard`.
 
-Check Firestore in the console to confirm the document was written.
+## 5. Go live: receive real webhooks from a real GitHub repo
 
-## 7. Deploy to Cloud Run
+No GCP needed for this either, a tunnel is enough:
+
+```bash
+ngrok http 8080
+```
+
+Then on the target repo: Settings → Webhooks → Add webhook
+
+- Payload URL: `https://<your-ngrok-url>/webhook/github`
+- Content type: `application/json`
+- Secret: your `GITHUB_WEBHOOK_SECRET`
+- Events: "Issues" only
+
+Label a real issue `agent-ready` and watch it run on `/dashboard`. This
+only stays live while your terminal, server, and tunnel are running,
+it's not a permanent deployment, see the Roadmap in README.md for that.
+
+---
+
+## Optional: deploy to GCP (Cloud Run + Firestore)
+
+Skip this section until you have a GCP project with billing enabled.
+Everything above works fully without it, this only matters for an
+always-on deployment instead of a local server + tunnel.
+
+Note: Firestore alone (Native mode, free Spark tier) can typically be
+provisioned through the Firebase console without linking a billing
+account at all, that's independent of Cloud Run, which does require
+billing to be enabled even to stay within its free tier. If you want to
+swap `RUN_STORE_BACKEND=firestore` before Cloud Run is ready, try the
+Firebase console route first.
+
+### GCP project and APIs
+
+```bash
+gcloud projects create YOUR_PROJECT_ID --name="SDLC Agent"
+gcloud config set project YOUR_PROJECT_ID
+gcloud billing accounts list
+gcloud billing projects link YOUR_PROJECT_ID --billing-account=YOUR_BILLING_ACCOUNT_ID
+
+gcloud services enable \
+  run.googleapis.com \
+  firestore.googleapis.com \
+  cloudbuild.googleapis.com \
+  secretmanager.googleapis.com
+```
+
+### Firestore (Native mode)
+
+```bash
+gcloud firestore databases create --location=us-east1
+```
+
+Set in `.env`: `GOOGLE_CLOUD_PROJECT=YOUR_PROJECT_ID`,
+`RUN_STORE_BACKEND=firestore`.
+
+### Deploy to Cloud Run
 
 ```bash
 gcloud run deploy sdlc-agent \
   --source . \
   --region us-east1 \
   --allow-unauthenticated \
-  --set-env-vars GOOGLE_CLOUD_PROJECT=YOUR_PROJECT_ID \
-  --set-secrets GITHUB_WEBHOOK_SECRET=github-webhook-secret:latest
+  --set-env-vars "GOOGLE_CLOUD_PROJECT=YOUR_PROJECT_ID,RUN_STORE_BACKEND=firestore,GITHUB_WEBHOOK_SECRET=YOUR_SECRET"
 ```
 
-Note: the command above uses Secret Manager for the webhook secret. Either create the secret first:
+(Prefer Secret Manager over a plain env var for the webhook secret in
+anything beyond a hackathon demo:
+`echo -n "YOUR_SECRET" | gcloud secrets create github-webhook-secret --data-file=-`,
+then `--set-secrets GITHUB_WEBHOOK_SECRET=github-webhook-secret:latest`.)
+
+### Grant the Cloud Run service account Firestore access
 
 ```bash
-echo -n "YOUR_SECRET" | gcloud secrets create github-webhook-secret --data-file=-
-```
-
-Or pass the secret directly as an env var (less secure, fine for hackathon):
-
-```bash
-gcloud run deploy sdlc-agent \
-  --source . \
-  --region us-east1 \
-  --allow-unauthenticated \
-  --set-env-vars "GOOGLE_CLOUD_PROJECT=YOUR_PROJECT_ID,GITHUB_WEBHOOK_SECRET=YOUR_SECRET"
-```
-
-Copy the Cloud Run service URL from the output (https://sdlc-agent-xxxx-ue.a.run.app).
-
-## 8. Grant Cloud Run access to Firestore
-
-```bash
-# Get the Cloud Run service account
 gcloud run services describe sdlc-agent --region us-east1 --format="value(spec.template.spec.serviceAccountName)"
-
-# Grant Firestore access (if not already via default compute SA)
 gcloud projects add-iam-policy-binding YOUR_PROJECT_ID \
   --member="serviceAccount:YOUR_SA@developer.gserviceaccount.com" \
   --role="roles/datastore.user"
 ```
 
-## 9. Register the GitHub webhook
-
-On the target GitHub repository:
-Settings > Webhooks > Add webhook
-
-- Payload URL: `https://YOUR_CLOUD_RUN_URL/webhook/github`
-- Content type: `application/json`
-- Secret: your `GITHUB_WEBHOOK_SECRET`
-- Events: select "Issues" only
-
-## 10. End-to-end verification
-
-1. Open the target GitHub repo
-2. Open any issue (or create one)
-3. Add the label `agent-ready`
-4. Check Cloud Run logs: `gcloud run logs read --service sdlc-agent --region us-east1`
-5. Check Firestore: a new document should appear in `pipeline_runs` with `status: queued`
-
-Phase 1 is complete when step 10 works end to end.
+Then register the webhook (step 5 above) pointing at the Cloud Run URL
+instead of a tunnel.

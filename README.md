@@ -97,14 +97,24 @@ issue, producing a real, reviewed, documented pull request:
 
 ## Running locally
 
-See [SETUP.md](SETUP.md) for the full walkthrough (GCP project, GitHub
-webhook, local run). Short version:
+See [SETUP.md](SETUP.md) for the full walkthrough (no GCP required to
+start). Short version:
 
 ```bash
 pip install -r requirements.txt
-cp .env.example .env   # fill in GOOGLE_API_KEY, GITHUB_WEBHOOK_SECRET
-uvicorn app.main:app --reload
+./scripts/setup.sh      # scaffolds .env and .github-mcp.env for you
+uvicorn app.main:app --reload --port 8080
 ```
+
+Then open `http://localhost:8080/dashboard` — a live, Jenkins-style
+stage tracker for every pipeline run, polling for updates while a run is
+in progress. Trigger a run with:
+
+```bash
+python3 -m app.pipeline.run_full_pipeline --repo owner/repo --issue N
+```
+
+and watch it move through all 8 stages on the dashboard in real time.
 
 Each agent also has a standalone runner for testing it in isolation
 against fixed fixtures, e.g.:
@@ -117,14 +127,19 @@ GOOGLE_API_KEY=... python3 -m app.agents.run_context_agent
 
 ```
 app/
-  main.py              FastAPI webhook receiver
+  main.py              FastAPI webhook receiver + dashboard routes
+  static/
+    dashboard.html      Live stage-tracker UI, polls the API below
   agents/              One file per agent, plus a standalone run_*.py
                         tester and fixtures for each
   pipeline/
     orchestrator.py     Wires all 8 agents together, both feedback loops
                          plus the Test Agent self-heal loop
     run_store.py        Shared run state (local JSON, Firestore-shaped)
+    stages.py            Derives dashboard stage status from a run doc
   sandbox/
     executor.py         execute(files, tests) -> results, the subprocess
                          sandbox boundary
+scripts/
+  setup.sh             Scaffolds .env and .github-mcp.env, see SETUP.md
 ```
