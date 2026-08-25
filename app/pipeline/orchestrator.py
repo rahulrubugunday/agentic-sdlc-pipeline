@@ -13,6 +13,17 @@ hand:
   - Feedback loop 2: Review Agent can send the run back to Code Agent
     with its feedback, which re-enters the Code Agent self-loop.
 
+Test Agent also self-loops (run_test_self_loop), on a narrower condition
+than Code Agent's: a pytest collection error (syntax error, bad import,
+anything that stops a test file from even running) is an authoring bug in
+the test file itself, not a real test result. Review Agent can only judge
+test outcomes, it has no path to send a broken test file back to Test
+Agent (see review_agent.py's instruction), so previously a collection
+error reached Review Agent as zero-signal noise. This loop fixes that at
+the source, before Review Agent ever sees it. A genuine failing assertion
+is left untouched and passed through, that is real signal Review Agent
+still needs to judge.
+
 Reuses each agent's own message-formatting functions from its Phase 2
 run_X_agent.py script rather than re-implementing prompt construction.
 """
@@ -56,6 +67,7 @@ GITHUB_MCP_ENV_FILE = os.path.join(REPO_ROOT, ".github-mcp.env")
 
 MAX_CODE_ATTEMPTS = 3
 MAX_REVIEW_LOOPS = 2
+MAX_TEST_ATTEMPTS = 3
 
 
 def parse_json(text: str) -> dict:
@@ -187,6 +199,89 @@ async def run_code_self_loop(
     return None, text
 
 
+def format_test_self_heal_message(broken: dict) -> str:
+    sections = [
+        f"--- {suite_name} suite ---\n"
+        f"pytest return code: {result['returncode']}\n"
+        f"stdout:\n{result['stdout']}\n"
+        f"stderr:\n{result['stderr']}"
+        for suite_name, result in broken.items()
+    ]
+    return (
+        "Your test file(s) failed before any test could even run (a "
+        "syntax error or other authoring bug in the file itself, not a "
+        "real test result). Fix the file and resubmit the exact same "
+        "JSON shape as before with corrected content. Do not change what "
+        "behavior the tests assert, only fix what stops them from "
+        "executing.\n\n" + "\n\n".join(sections)
+    )
+
+
+async def run_test_self_loop(
+    runner: InMemoryRunner, session_id: str, response_text: str,
+    code_files: dict, repo_dir: str,
+    store=None, run_id: str | None = None, log_key: str = "test_self_loop_attempts",
+) -> tuple[dict | None, dict | None, str]:
+    """Test Agent's self-heal loop. Only retries a pytest collection error
+    (returncode 2, or "error during collection" in stdout), which means
+    the test file never ran at all, that's an authoring bug in the test
+    file, not evidence about the product code. A genuine failing assertion
+    (returncode 1, the file did run) is passed through untouched, that is
+    exactly the signal Review Agent exists to judge.
+
+    Returns (parsed, results, last_raw_text). parsed/results are None if a
+    collection error persists after MAX_TEST_ATTEMPTS, the caller treats
+    that as a hard pipeline failure the same way run_code_self_loop does."""
+    attempts_log = []
+
+    def log_attempt(entry: dict) -> None:
+        attempts_log.append(entry)
+        if store is not None and run_id is not None:
+            store.write_field(run_id, log_key, attempts_log)
+
+    text = response_text
+    for attempt in range(1, MAX_TEST_ATTEMPTS + 1):
+        try:
+            parsed = parse_json(text)
+        except (json.JSONDecodeError, AttributeError):
+            log_attempt({"attempt": attempt, "outcome": "malformed_json", "raw_text": text})
+            if attempt == MAX_TEST_ATTEMPTS:
+                return None, None, text
+            text = await send_turn(runner, session_id, JSON_FORMAT_RETRY_MESSAGE)
+            continue
+
+        regression_tests = {t["path"]: t["content"] for t in parsed.get("regression_tests", [])}
+        e2e_tests = {t["path"]: t["content"] for t in parsed.get("e2e_tests", [])}
+
+        results = {}
+        broken = {}
+        for suite_name, tests in [("regression", regression_tests), ("e2e", e2e_tests)]:
+            if not tests:
+                results[suite_name] = {"passed": None, "reason": "no tests written"}
+                continue
+            r = execute(code_files, tests, base_dir=repo_dir)
+            results[suite_name] = {
+                "passed": r.passed, "returncode": r.returncode,
+                "stdout": r.stdout, "stderr": r.stderr,
+            }
+            if r.returncode == 2 or "error during collection" in r.stdout.lower():
+                broken[suite_name] = results[suite_name]
+
+        log_attempt({
+            "attempt": attempt,
+            "outcome": "collection_broken" if broken else "ran",
+            "broken_suites": list(broken),
+        })
+
+        if not broken:
+            return parsed, results, text
+        if attempt == MAX_TEST_ATTEMPTS:
+            return None, None, text
+        text = await send_turn(runner, session_id, format_test_self_heal_message(broken))
+
+    return None, None, text
+
+
 def format_review_feedback_message(review_output: dict) -> str:
     return (
         "Review Agent requested changes. Fix the root cause and resubmit "
@@ -250,28 +345,25 @@ async def run_pipeline(run_id: str, issue: dict, code_ref: str = "main") -> dict
             test_files_output = None
             test_results = None
             for review_attempt in range(1, MAX_REVIEW_LOOPS + 1):
-                test_files_output = await run_agent_json(
-                    build_test_agent(), f"test_{run_id}_{review_attempt}",
-                    format_test_message(issue, requirements_output, design_output, code_output)
-                )
-                regression_tests = {
-                    t["path"]: t["content"] for t in test_files_output.get("regression_tests", [])
-                }
-                e2e_tests = {
-                    t["path"]: t["content"] for t in test_files_output.get("e2e_tests", [])
-                }
                 code_files = {f["path"]: f["content"] for f in code_output.get("files", [])}
 
-                test_results = {}
-                for suite_name, tests in [("regression", regression_tests), ("e2e", e2e_tests)]:
-                    if not tests:
-                        test_results[suite_name] = {"passed": None, "reason": "no tests written"}
-                        continue
-                    r = execute(code_files, tests, base_dir=repo_dir)
-                    test_results[suite_name] = {
-                        "passed": r.passed, "returncode": r.returncode,
-                        "stdout": r.stdout, "stderr": r.stderr,
-                    }
+                test_agent = build_test_agent()
+                test_runner = InMemoryRunner(agent=test_agent, app_name=f"test_{run_id}_{review_attempt}")
+                test_session = await test_runner.session_service.create_session(
+                    app_name=f"test_{run_id}_{review_attempt}", user_id="pipeline"
+                )
+                first_test_text = await send_turn(
+                    test_runner, test_session.id,
+                    format_test_message(issue, requirements_output, design_output, code_output)
+                )
+                test_files_output, test_results, _ = await run_test_self_loop(
+                    test_runner, test_session.id, first_test_text, code_files, repo_dir,
+                    store=store, run_id=run_id,
+                    log_key=f"test_self_loop_attempts_{review_attempt}",
+                )
+                if test_files_output is None:
+                    store.write_field(run_id, "status", "failed_test_self_loop")
+                    return store.read_run(run_id)
                 store.write_field(run_id, f"test_output_attempt_{review_attempt}", test_results)
 
                 review_output = await run_agent_json(
