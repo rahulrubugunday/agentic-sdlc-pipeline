@@ -1,0 +1,24 @@
+{
+  "problem_statement": "The candidate profile embedding is recomputed on every call to score_jobs in tools/scorer.py by reading data/profile.txt and calling _get_embedding, rather than being cached.",
+  "acceptance_criteria": [
+    "The candidate profile embedding is computed once and reused across subsequent score_jobs calls if data/profile.txt has not changed.",
+    "The candidate profile embedding is automatically recomputed if data/profile.txt has changed (detected via modification time, hash, or equivalent file change tracking mechanism).",
+    "Job embeddings continue to be computed fresh per job on every run without caching.",
+    "The README.md no longer lists the candidate profile embedding recomputation as a known limitation."
+  ],
+  "affected_files": [
+    "tools/scorer.py",
+    "README.md"
+  ],
+  "constraints": [
+    "Job embeddings must still be computed fresh per job on every run.",
+    "Behavior must remain correct if data/profile.txt is updated between runs."
+  ],
+  "out_of_scope": [
+    "Caching job embeddings.",
+    "Changing the embedding model or logic for generating embeddings."
+  ],
+  "open_questions": [
+    "Should file change detection rely strictly on modification time (mtime), content hash, or both?"
+  ]
+}
