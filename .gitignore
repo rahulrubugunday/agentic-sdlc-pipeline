@@ -1,0 +1,8 @@
+.env
+.github-mcp.env
+__pycache__/
+*.pyc
+.venv/
+.run_store/
+.claude/settings.local.json
+CLAUDE.md

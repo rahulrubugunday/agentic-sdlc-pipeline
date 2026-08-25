@@ -1,0 +1,15 @@
+{
+  "mcpServers": {
+    "github": {
+      "command": "docker",
+      "args": [
+        "run",
+        "-i",
+        "--rm",
+        "--env-file",
+        "/Users/rahulrubugunday/Hackathon/SDLC/.github-mcp.env",
+        "ghcr.io/github/github-mcp-server"
+      ]
+    }
+  }
+}
