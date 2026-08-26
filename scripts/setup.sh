@@ -43,4 +43,3 @@ fi
 echo ""
 echo "Next: fill in the two values above, then:"
 echo "  uvicorn app.main:app --reload --port 8080"
-echo "  open http://localhost:8080/dashboard"

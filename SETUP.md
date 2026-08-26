@@ -36,9 +36,7 @@ two values still need filling in by hand:
 uvicorn app.main:app --reload --port 8080
 ```
 
-- `http://localhost:8080/healthz` → `{"status":"ok"}`
-- `http://localhost:8080/dashboard` → live view of every pipeline run,
-  Jenkins-style stage tracker per run. Empty until you run something.
+`http://localhost:8080/healthz` → `{"status":"ok"}`
 
 ## 3. Run the pipeline against a real issue, no webhook needed
 
@@ -48,8 +46,9 @@ Fastest way to see all 8 agents run end to end:
 python3 -m app.pipeline.run_full_pipeline --repo owner/repo --issue N
 ```
 
-Open `/dashboard` in a browser while this runs, it polls every 3s and
-picks up progress live, since the CLI script and the server both read
+It prints the final status and, on success, the opened PR's URL. While
+it's running, `GET /runs/{run_id}` on the server (started in step 2)
+shows the run's state, since the CLI script and the server both read
 the same local run store.
 
 ## 4. Test the webhook path locally, simulating a real GitHub delivery
@@ -66,8 +65,8 @@ curl -X POST http://localhost:8080/webhook/github \
   -d "$PAYLOAD"
 ```
 
-Expected: `{"run_id":"...","status":"queued"}`, and a new run showing up
-on `/dashboard`.
+Expected: `{"run_id":"...","status":"queued"}`. `GET /runs/{run_id}` with
+that ID shows the run progressing as it goes.
 
 ## 5. Go live: receive real webhooks from a real GitHub repo
 
@@ -84,9 +83,10 @@ Then on the target repo: Settings → Webhooks → Add webhook
 - Secret: your `GITHUB_WEBHOOK_SECRET`
 - Events: "Issues" only
 
-Label a real issue `agent-ready` and watch it run on `/dashboard`. This
-only stays live while your terminal, server, and tunnel are running,
-it's not a permanent deployment, see the Roadmap in README.md for that.
+Label a real issue `agent-ready` and check `GET /runs/{run_id}` to watch
+it progress. This only stays live while your terminal, server, and
+tunnel are running, it's not a permanent deployment, see the Roadmap in
+README.md for that.
 
 ---
 
