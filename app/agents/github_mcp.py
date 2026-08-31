@@ -1,7 +1,8 @@
-"""Shared GitHub MCP toolset builder.
+"""Context Agent's GitHub MCP toolset.
 
-Context Agent and Deploy Agent both talk to GitHub through the official
-github-mcp-server over stdio. Transport is picked at build time:
+Context Agent talks to GitHub through the official github-mcp-server over
+stdio (the deploy step uses direct API calls, see app/pipeline/deployer.py).
+Transport is picked at build time:
 
 1. If a `github-mcp-server` binary is on PATH, run it directly. This is
    the Cloud Run path: the Dockerfile copies the binary out of GitHub's
@@ -18,6 +19,7 @@ PAT resolution order:
 
 import os
 import shutil
+import subprocess
 
 from google.adk.tools.mcp_tool import McpToolset, StdioConnectionParams
 from mcp import StdioServerParameters
@@ -75,3 +77,25 @@ def build_github_toolset(tool_filter: list[str]) -> McpToolset:
         ),
         tool_filter=tool_filter,
     )
+
+
+def preflight() -> None:
+    """Fail a pipeline run up front if the GitHub MCP server cannot even
+    start. Without this, a broken binary just makes ADK run Context Agent
+    with no tools, and it hallucinates the repo instead of erroring."""
+    params = _server_params()
+    if params.command == "docker":
+        return  # local fallback; docker surfaces its own errors
+    try:
+        subprocess.run(
+            [params.command, "--version"],
+            capture_output=True, timeout=15, stdin=subprocess.DEVNULL,
+        )
+    except OSError as e:
+        # the binary is there but cannot be executed (missing loader, bad
+        # arch, permissions): the failure mode we want to catch early.
+        raise RuntimeError(
+            f"github-mcp-server preflight failed ({params.command}): {e}"
+        ) from e
+    except subprocess.TimeoutExpired:
+        pass  # it executed, just did not answer --version quickly; fine

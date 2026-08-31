@@ -28,6 +28,7 @@ Reuses each agent's own message-formatting functions from its Phase 2
 run_X_agent.py script rather than re-implementing prompt construction.
 """
 
+import ast
 import asyncio
 import json
 import os
@@ -44,7 +45,7 @@ from app.agents.code_agent import build_code_agent
 from app.agents.test_agent import build_test_agent
 from app.agents.review_agent import build_review_agent
 from app.agents.documentor_agent import build_documentor_agent
-from app.agents.github_mcp import load_github_pat
+from app.agents.github_mcp import load_github_pat, preflight as mcp_preflight
 
 from app.agents.run_context_agent import format_user_message as format_context_message
 from app.agents.run_requirements_agent import format_user_message as format_requirements_message
@@ -93,21 +94,33 @@ RATE_LIMIT_BACKOFF_SECONDS = 32
 PACE_SECONDS = float(os.environ.get("PIPELINE_PACE_SECONDS", "8"))
 
 
-def _is_rate_limit(exc: BaseException) -> bool:
-    """A 429 reaches here in more than one shape: a raw google.genai
-    ClientError, or ADK's google_llm._ResourceExhaustedError wrapping it,
-    or that re-raised again out of the workflow runner. Match on content
-    rather than type so none of those slip past the retry."""
+def _retry_backoff(exc: BaseException) -> float | None:
+    """Seconds to back off before retrying this exception, or None to not
+    retry it.
+
+    A 429 reaches here in more than one shape: a raw google.genai
+    ClientError, ADK's google_llm._ResourceExhaustedError wrapping it, or
+    that re-raised out of the workflow runner. Match on content, not type.
+
+    An MCP session failure ("[Errno 2]" spawning github-mcp-server) is a
+    transient race under load: when the toolset fails to load, ADK runs
+    the agent tool-less and the model hallucinates, so retry it rather
+    than accept a degraded turn. Short backoff, it is a spawn race not a
+    quota wall."""
     if getattr(exc, "code", None) == 429:
-        return True
+        return RATE_LIMIT_BACKOFF_SECONDS
     text = str(exc)
-    return "RESOURCE_EXHAUSTED" in text or "429" in text
+    if "RESOURCE_EXHAUSTED" in text or "429" in text:
+        return RATE_LIMIT_BACKOFF_SECONDS
+    if "MCP session" in text or "McpToolset" in text:
+        return 3.0
+    return None
 
 
 async def send_turn(runner: InMemoryRunner, session_id: str, message: str) -> str:
     """Every model turn in the pipeline goes through here, so this is the
-    one place to pace and to absorb rate-limit errors. Paces first, then
-    retries on 429 with a fixed backoff."""
+    one place to pace and to absorb transient failures. Paces first, then
+    retries 429s and MCP spawn races with a backoff."""
     user_message = types.Content(role="user", parts=[types.Part(text=message)])
     for attempt in range(1, RATE_LIMIT_MAX_RETRIES + 1):
         if PACE_SECONDS:
@@ -123,8 +136,9 @@ async def send_turn(runner: InMemoryRunner, session_id: str, message: str) -> st
                             final_text += part.text
             return final_text
         except Exception as e:
-            if _is_rate_limit(e) and attempt < RATE_LIMIT_MAX_RETRIES:
-                await asyncio.sleep(RATE_LIMIT_BACKOFF_SECONDS)
+            backoff = _retry_backoff(e)
+            if backoff is not None and attempt < RATE_LIMIT_MAX_RETRIES:
+                await asyncio.sleep(backoff)
                 continue
             raise
 
@@ -207,6 +221,18 @@ async def run_code_self_loop(
     return None, text
 
 
+def _first_syntax_error(files: dict[str, str]) -> str | None:
+    """A generated test file that is not valid Python never gets to run.
+    pytest reports that as a collection error, but catching it here is
+    faster and gives the agent a precise message to fix."""
+    for path, content in files.items():
+        try:
+            ast.parse(content, filename=path)
+        except SyntaxError as e:
+            return f"{path}: {type(e).__name__}: {e}"
+    return None
+
+
 def format_test_self_heal_message(broken: dict) -> str:
     sections = [
         f"--- {suite_name} suite ---\n"
@@ -267,6 +293,14 @@ async def run_test_self_loop(
             if not tests:
                 results[suite_name] = {"passed": None, "reason": "no tests written"}
                 continue
+            syntax_err = _first_syntax_error(tests)
+            if syntax_err:
+                results[suite_name] = {
+                    "passed": False, "returncode": 2,
+                    "stdout": f"test file does not parse: {syntax_err}", "stderr": "",
+                }
+                broken[suite_name] = results[suite_name]
+                continue
             r = execute(code_files, tests, base_dir=repo_dir)
             results[suite_name] = {
                 "passed": r.passed, "returncode": r.returncode,
@@ -311,6 +345,8 @@ async def run_pipeline(run_id: str, issue: dict, code_ref: str = "main") -> dict
     })
 
     try:
+        mcp_preflight()
+
         context_output = await run_agent_json(
             build_context_agent(), f"context_{run_id}", format_context_message(issue)
         )

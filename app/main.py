@@ -16,6 +16,20 @@ app = FastAPI()
 
 WEBHOOK_SECRET = os.environ["GITHUB_WEBHOOK_SECRET"]
 
+# GitHub sometimes delivers the same `labeled` event 2-3 times within a
+# second. Without this, each delivery starts its own pipeline run and
+# they contend (shared Gemini quota, concurrent MCP subprocess spawns).
+# In-process only: the burst lands on one Cloud Run instance, and a
+# process restart clearing the set is harmless.
+_active_issue_runs: set[tuple[str, int]] = set()
+
+
+async def _run_pipeline_tracked(run_id: str, issue: dict, key: tuple[str, int]) -> None:
+    try:
+        await run_pipeline(run_id, issue)
+    finally:
+        _active_issue_runs.discard(key)
+
 
 def verify_signature(payload: bytes, sig_header: str) -> bool:
     if not sig_header or not sig_header.startswith("sha256="):
@@ -24,6 +38,11 @@ def verify_signature(payload: bytes, sig_header: str) -> bool:
     return hmac.compare_digest(f"sha256={expected}", sig_header)
 
 
+# Cloud Run's frontend edge-cached a 404 for /healthz during the first
+# deploy's propagation window and never let go, so also answer on / and
+# /health. All three are the same liveness check.
+@app.get("/")
+@app.get("/health")
 @app.get("/healthz")
 async def healthz():
     return {"status": "ok"}
@@ -53,6 +72,10 @@ async def github_webhook(request: Request, background_tasks: BackgroundTasks):
     issue_body = body["issue"]
     repo = body["repository"]
 
+    dedupe_key = (repo["full_name"], issue_body["number"])
+    if dedupe_key in _active_issue_runs:
+        return {"ignored": True, "reason": "a run for this issue is already in progress"}
+
     run_id = uuid.uuid4().hex
     store = get_run_store()
     store.create_run(run_id, {
@@ -79,7 +102,8 @@ async def github_webhook(request: Request, background_tasks: BackgroundTasks):
         "repo_full_name": repo["full_name"],
         "repo_clone_url": repo["clone_url"],
     }
-    background_tasks.add_task(run_pipeline, run_id, issue)
+    _active_issue_runs.add(dedupe_key)
+    background_tasks.add_task(_run_pipeline_tracked, run_id, issue, dedupe_key)
 
     return {"run_id": run_id, "status": "queued"}
 
