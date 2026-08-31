@@ -1,0 +1,22 @@
+# Runtime dependencies of the demo target repo (agentic-job-tracker),
+# installed into the pipeline image so the sandbox can `import main` the
+# same way a developer's machine can. Only the subset reachable from an
+# `import main` is needed:
+#   main -> graph.graph      -> langgraph
+#         -> graph.nodes -> tools.fetcher -> requests
+#                        -> tools.scorer  -> torch, numpy, scikit-learn
+# torch is the CPU-only wheel (see the Dockerfile --index-url).
+#
+# This is the pragmatic stand-in for a per-run isolated sandbox that
+# installs the target repo's full environment; see CLAUDE.md's execution
+# boundary decision.
+# langgraph unpinned: graph/graph.py only uses the stable
+# `from langgraph.graph import StateGraph, END`, and the repo's pin
+# (1.2.6) may not resolve. langgraph pulls langchain-core itself.
+langgraph
+requests
+numpy<2
+scikit-learn
+torch==2.2.2
+pypdf
+beautifulsoup4

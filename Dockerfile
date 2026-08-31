@@ -17,6 +17,14 @@ WORKDIR /app
 COPY requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt
 
+# Runtime deps of the demo target repo, so the sandbox can import its
+# modules. torch from the CPU-only wheel index to keep the image sane.
+COPY sandbox-requirements.txt .
+RUN pip install --no-cache-dir \
+    --index-url https://download.pytorch.org/whl/cpu \
+    --extra-index-url https://pypi.org/simple \
+    -r sandbox-requirements.txt
+
 COPY app/ ./app/
 
 ENV PORT=8080
