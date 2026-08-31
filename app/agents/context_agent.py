@@ -1,13 +1,10 @@
 import os
 
 from google.adk.agents import LlmAgent
-from google.adk.tools.mcp_tool import McpToolset
-from mcp import StdioServerParameters
 
-REPO_ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-GITHUB_MCP_ENV_FILE = os.path.join(REPO_ROOT, ".github-mcp.env")
+from app.agents.github_mcp import build_github_toolset
 
-MODEL = os.environ.get("CONTEXT_AGENT_MODEL", "gemini-flash-lite-latest")
+MODEL = os.environ.get("CONTEXT_AGENT_MODEL", "gemini-3.5-flash-lite")
 
 INSTRUCTION = """\
 You are the Context Agent in an autonomous SDLC pipeline. You run first,
@@ -45,20 +42,7 @@ explain why in "summary".
 
 
 def build_context_agent() -> LlmAgent:
-    github_toolset = McpToolset(
-        connection_params=StdioServerParameters(
-            command="docker",
-            args=[
-                "run",
-                "-i",
-                "--rm",
-                "--env-file",
-                GITHUB_MCP_ENV_FILE,
-                "ghcr.io/github/github-mcp-server",
-            ],
-        ),
-        tool_filter=["search_code", "get_file_contents"],
-    )
+    github_toolset = build_github_toolset(["search_code", "get_file_contents"])
 
     return LlmAgent(
         name="context_agent",

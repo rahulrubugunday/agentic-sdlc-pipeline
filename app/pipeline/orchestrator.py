@@ -36,7 +36,6 @@ import tempfile
 
 from google.adk.runners import InMemoryRunner
 from google.genai import types
-from google.genai.errors import ClientError
 
 from app.agents.context_agent import build_context_agent
 from app.agents.requirements_agent import build_requirements_agent
@@ -45,7 +44,7 @@ from app.agents.code_agent import build_code_agent
 from app.agents.test_agent import build_test_agent
 from app.agents.review_agent import build_review_agent
 from app.agents.documentor_agent import build_documentor_agent
-from app.agents.deploy_agent import build_deploy_agent
+from app.agents.github_mcp import load_github_pat
 
 from app.agents.run_context_agent import format_user_message as format_context_message
 from app.agents.run_requirements_agent import format_user_message as format_requirements_message
@@ -57,13 +56,10 @@ from app.agents.run_code_agent import (
 from app.agents.run_test_agent import format_message as format_test_message
 from app.agents.run_review_agent import format_message as format_review_message
 from app.agents.run_documentor_agent import format_message as format_documentor_message
-from app.agents.run_deploy_agent import format_message as format_deploy_message
 
+from app.pipeline.deployer import deploy
 from app.pipeline.run_store import get_run_store
 from app.sandbox.executor import execute
-
-REPO_ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-GITHUB_MCP_ENV_FILE = os.path.join(REPO_ROOT, ".github-mcp.env")
 
 MAX_CODE_ATTEMPTS = 3
 MAX_REVIEW_LOOPS = 2
@@ -74,16 +70,8 @@ def parse_json(text: str) -> dict:
     return json.loads(text.strip().strip("`").removeprefix("json").strip())
 
 
-def _load_github_pat() -> str:
-    with open(GITHUB_MCP_ENV_FILE) as f:
-        for line in f:
-            if line.startswith("GITHUB_PERSONAL_ACCESS_TOKEN="):
-                return line.strip().split("=", 1)[1]
-    raise RuntimeError(f"GITHUB_PERSONAL_ACCESS_TOKEN not found in {GITHUB_MCP_ENV_FILE}")
-
-
 def clone_repo(repo_full_name: str, dest_dir: str, ref: str = "main") -> None:
-    pat = _load_github_pat()
+    pat = load_github_pat()
     url = f"https://x-access-token:{pat}@github.com/{repo_full_name}.git"
     subprocess.run(
         ["git", "clone", "--depth", "1", "--branch", ref, url, dest_dir],
@@ -93,17 +81,37 @@ def clone_repo(repo_full_name: str, dest_dir: str, ref: str = "main") -> None:
     )
 
 
-RATE_LIMIT_MAX_RETRIES = 5
-RATE_LIMIT_BACKOFF_SECONDS = 25
+RATE_LIMIT_MAX_RETRIES = 8
+RATE_LIMIT_BACKOFF_SECONDS = 32
+
+# The Gemini free tier is 15 requests/minute per model. Running 8 agents
+# back to back, several of them multi-turn for tool use, blows through
+# that in seconds. PACE_SECONDS is a fixed gap before every model turn so
+# the steady-state request rate stays under the limit instead of relying
+# on backoff to dig out of a hole. Overridable so a paid key can set it
+# to 0.
+PACE_SECONDS = float(os.environ.get("PIPELINE_PACE_SECONDS", "8"))
+
+
+def _is_rate_limit(exc: BaseException) -> bool:
+    """A 429 reaches here in more than one shape: a raw google.genai
+    ClientError, or ADK's google_llm._ResourceExhaustedError wrapping it,
+    or that re-raised again out of the workflow runner. Match on content
+    rather than type so none of those slip past the retry."""
+    if getattr(exc, "code", None) == 429:
+        return True
+    text = str(exc)
+    return "RESOURCE_EXHAUSTED" in text or "429" in text
 
 
 async def send_turn(runner: InMemoryRunner, session_id: str, message: str) -> str:
-    """Real back-to-back orchestration hits the free-tier per-minute quota
-    in a way running one agent at a time in Phase 2 testing never did.
-    Retry on 429 with a fixed backoff rather than letting the whole run
-    die on a transient rate limit."""
+    """Every model turn in the pipeline goes through here, so this is the
+    one place to pace and to absorb rate-limit errors. Paces first, then
+    retries on 429 with a fixed backoff."""
     user_message = types.Content(role="user", parts=[types.Part(text=message)])
     for attempt in range(1, RATE_LIMIT_MAX_RETRIES + 1):
+        if PACE_SECONDS:
+            await asyncio.sleep(PACE_SECONDS)
         try:
             final_text = ""
             async for event in runner.run_async(
@@ -114,8 +122,8 @@ async def send_turn(runner: InMemoryRunner, session_id: str, message: str) -> st
                         if part.text:
                             final_text += part.text
             return final_text
-        except ClientError as e:
-            if e.code == 429 and attempt < RATE_LIMIT_MAX_RETRIES:
+        except Exception as e:
+            if _is_rate_limit(e) and attempt < RATE_LIMIT_MAX_RETRIES:
                 await asyncio.sleep(RATE_LIMIT_BACKOFF_SECONDS)
                 continue
             raise
@@ -403,9 +411,8 @@ async def run_pipeline(run_id: str, issue: dict, code_ref: str = "main") -> dict
             )
             store.write_field(run_id, "adr_markdown", adr_markdown)
 
-            deploy_output = await run_agent_json(
-                build_deploy_agent(), f"deploy_{run_id}",
-                format_deploy_message(issue, code_output, test_files_output, adr_markdown)
+            deploy_output = await asyncio.to_thread(
+                deploy, issue, code_output, test_files_output, adr_markdown
             )
             store.write_field(run_id, "deploy_output", deploy_output)
             store.write_field(run_id, "status", "completed")

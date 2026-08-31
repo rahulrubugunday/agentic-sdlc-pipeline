@@ -2,7 +2,7 @@ import os
 
 from google.adk.agents import LlmAgent
 
-MODEL = os.environ.get("DOCUMENTOR_AGENT_MODEL", "gemini-flash-lite-latest")
+MODEL = os.environ.get("DOCUMENTOR_AGENT_MODEL", "gemini-3.5-flash-lite")
 
 INSTRUCTION = """\
 You are the Documentor Agent in an autonomous SDLC pipeline. You run

@@ -7,7 +7,7 @@ from mcp import StdioServerParameters
 REPO_ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 GITHUB_MCP_ENV_FILE = os.path.join(REPO_ROOT, ".github-mcp.env")
 
-MODEL = os.environ.get("CODE_AGENT_MODEL", "gemini-flash-lite-latest")
+MODEL = os.environ.get("CODE_AGENT_MODEL", "gemini-3.5-flash-lite")
 
 INSTRUCTION = """\
 You are the Code Agent in an autonomous SDLC pipeline. You run after

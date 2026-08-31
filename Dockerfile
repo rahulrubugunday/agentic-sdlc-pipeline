@@ -1,4 +1,16 @@
+# Pull the official GitHub MCP server binary out of GitHub's published
+# image so it can run over stdio with no Docker daemon at runtime, which
+# is what Cloud Run needs (see app/agents/github_mcp.py).
+FROM ghcr.io/github/github-mcp-server AS ghmcp
+
 FROM python:3.12-slim
+
+# git is needed by orchestrator.clone_repo to fetch the target repo.
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends git \
+    && rm -rf /var/lib/apt/lists/*
+
+COPY --from=ghmcp /server/github-mcp-server /usr/local/bin/github-mcp-server
 
 WORKDIR /app
 

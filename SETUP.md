@@ -7,10 +7,14 @@ file.
 ## Prerequisites
 
 - Python 3.10+
-- Docker, running (the GitHub MCP server runs as a container)
 - A Gemini API key: https://aistudio.google.com (free tier)
 - A GitHub Personal Access Token with `repo` scope, for whichever repo
   you want the pipeline to act on
+- Docker running is optional. Context Agent and Deploy Agent talk to the
+  GitHub MCP server through a `github-mcp-server` binary if one is on
+  PATH, else they fall back to `docker run ghcr.io/github/github-mcp-server`.
+  So a fresh clone with Docker running works with no extra install. The
+  Cloud Run image bakes the binary in and needs no Docker at runtime.
 
 ## 1. Install and configure
 
@@ -90,32 +94,31 @@ README.md for that.
 
 ---
 
-## Optional: deploy to GCP (Cloud Run + Firestore)
+## Deploy to GCP (Cloud Run + Firestore)
 
-Skip this section until you have a GCP project with billing enabled.
-Everything above works fully without it, this only matters for an
-always-on deployment instead of a local server + tunnel.
+This is done. The live service is:
 
-Note: Firestore alone (Native mode, free Spark tier) can typically be
-provisioned through the Firebase console without linking a billing
-account at all, that's independent of Cloud Run, which does require
-billing to be enabled even to stay within its free tier. If you want to
-swap `RUN_STORE_BACKEND=firestore` before Cloud Run is ready, try the
-Firebase console route first.
+    https://sdlc-agent-7n27zrsqca-ue.a.run.app
+
+Project `sdlc-agent-rr-2026`, region `us-east1`, Firestore Native mode,
+`RUN_STORE_BACKEND=firestore`. The steps below are the record of how it
+was set up, and what to re-run to redeploy.
+
+Everything in the local sections above still works without any of this,
+it is the always-on alternative to a local server plus tunnel.
 
 ### GCP project and APIs
 
 ```bash
-gcloud projects create YOUR_PROJECT_ID --name="SDLC Agent"
-gcloud config set project YOUR_PROJECT_ID
-gcloud billing accounts list
-gcloud billing projects link YOUR_PROJECT_ID --billing-account=YOUR_BILLING_ACCOUNT_ID
+gcloud projects create sdlc-agent-rr-2026 --name="SDLC Agent"
+gcloud config set project sdlc-agent-rr-2026
+gcloud billing projects link sdlc-agent-rr-2026 --billing-account=YOUR_BILLING_ACCOUNT_ID
 
 gcloud services enable \
   run.googleapis.com \
   firestore.googleapis.com \
   cloudbuild.googleapis.com \
-  secretmanager.googleapis.com
+  artifactregistry.googleapis.com
 ```
 
 ### Firestore (Native mode)
@@ -124,32 +127,42 @@ gcloud services enable \
 gcloud firestore databases create --location=us-east1
 ```
 
-Set in `.env`: `GOOGLE_CLOUD_PROJECT=YOUR_PROJECT_ID`,
-`RUN_STORE_BACKEND=firestore`.
-
 ### Deploy to Cloud Run
+
+The service needs six env vars: `GOOGLE_CLOUD_PROJECT`,
+`RUN_STORE_BACKEND=firestore`, `GOOGLE_GENAI_USE_VERTEXAI=FALSE`, plus
+`GOOGLE_API_KEY`, `GITHUB_WEBHOOK_SECRET`, `GITHUB_PERSONAL_ACCESS_TOKEN`
+from `.env` and `.github-mcp.env`. Put them in an `env.yaml` outside the
+repo (so it is not in the build upload) and deploy:
 
 ```bash
 gcloud run deploy sdlc-agent \
   --source . \
   --region us-east1 \
   --allow-unauthenticated \
-  --set-env-vars "GOOGLE_CLOUD_PROJECT=YOUR_PROJECT_ID,RUN_STORE_BACKEND=firestore,GITHUB_WEBHOOK_SECRET=YOUR_SECRET"
+  --no-cpu-throttling \
+  --cpu=1 --memory=2Gi --timeout=3600 --max-instances=3 \
+  --env-vars-file=/path/outside/repo/env.yaml
 ```
 
-(Prefer Secret Manager over a plain env var for the webhook secret in
-anything beyond a hackathon demo:
-`echo -n "YOUR_SECRET" | gcloud secrets create github-webhook-secret --data-file=-`,
-then `--set-secrets GITHUB_WEBHOOK_SECRET=github-webhook-secret:latest`.)
+`--no-cpu-throttling` keeps CPU allocated after the HTTP response returns
+so the background pipeline task can finish. `--source .` builds with the
+Dockerfile, which copies the `github-mcp-server` binary out of
+`ghcr.io/github/github-mcp-server` and installs `git`.
 
 ### Grant the Cloud Run service account Firestore access
 
 ```bash
-gcloud run services describe sdlc-agent --region us-east1 --format="value(spec.template.spec.serviceAccountName)"
-gcloud projects add-iam-policy-binding YOUR_PROJECT_ID \
-  --member="serviceAccount:YOUR_SA@developer.gserviceaccount.com" \
-  --role="roles/datastore.user"
+gcloud projects add-iam-policy-binding sdlc-agent-rr-2026 \
+  --member="serviceAccount:157625275845-compute@developer.gserviceaccount.com" \
+  --role="roles/datastore.user" --condition=None
 ```
 
-Then register the webhook (step 5 above) pointing at the Cloud Run URL
-instead of a tunnel.
+### Register the webhook
+
+On the target repo: Settings > Webhooks > Add webhook
+
+- Payload URL: `https://sdlc-agent-7n27zrsqca-ue.a.run.app/webhook/github`
+- Content type: `application/json`
+- Secret: your `GITHUB_WEBHOOK_SECRET`
+- Events: "Issues" only
