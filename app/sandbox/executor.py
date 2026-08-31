@@ -25,31 +25,34 @@ class ExecutionResult:
     stderr: str
 
 
-def _install_requirements(tmp: str) -> ExecutionResult | None:
-    """The generated code often imports third-party packages the pipeline
-    container does not have (pypdf, requests, ...). If the sandboxed repo
-    carries a requirements.txt (the repo's own, plus whatever Code Agent
-    added), install it so imports resolve. Returns an ExecutionResult on
-    failure, None on success or when there is nothing to install.
+def _install_requirements(tmp: str) -> None:
+    """Best effort, never raises. Install the sandboxed repo's
+    requirements so generated code can import third-party packages
+    (pypdf, ...).
 
-    Installs into the container's site-packages, not a per-call venv: one
-    pipeline run at a time (webhook dedupe), instances are ephemeral, and
-    pip skips already-satisfied packages so repeat calls in a run are
-    cheap.
+    Uses --no-deps: many repos pin a full `pip freeze` that will not
+    resolve against the pipeline container's own dependency set
+    (protobuf, grpc, ...), and letting pip's resolver run turns that into
+    a hard failure. --no-deps installs each named package and skips
+    transitive resolution; a genuinely missing transitive dep then shows
+    up as an ordinary test failure the Code Agent can react to, rather
+    than blocking the whole run here.
+
+    Installs into the container site-packages: one pipeline run at a time
+    (webhook dedupe), instances are ephemeral, pip skips satisfied
+    packages so repeat calls in a run are cheap.
     """
     req = os.path.join(tmp, "requirements.txt")
     if not os.path.isfile(req):
-        return None
-    proc = subprocess.run(
-        ["python3", "-m", "pip", "install", "--quiet", "--no-input", "-r", req],
-        capture_output=True, text=True, timeout=PIP_INSTALL_TIMEOUT,
-    )
-    if proc.returncode != 0:
-        return ExecutionResult(
-            passed=False, returncode=proc.returncode,
-            stdout=proc.stdout, stderr=f"pip install failed:\n{proc.stderr[-2000:]}",
+        return
+    try:
+        subprocess.run(
+            ["python3", "-m", "pip", "install", "--quiet", "--no-input",
+             "--no-deps", "-r", req],
+            capture_output=True, text=True, timeout=PIP_INSTALL_TIMEOUT,
         )
-    return None
+    except (subprocess.SubprocessError, OSError):
+        pass
 
 
 def execute(
@@ -77,15 +80,7 @@ def execute(
             with open(full_path, "w") as f:
                 f.write(content)
 
-        try:
-            install_failure = _install_requirements(tmp)
-        except subprocess.TimeoutExpired:
-            return ExecutionResult(
-                passed=False, returncode=-1, stdout="",
-                stderr=f"pip install timed out after {PIP_INSTALL_TIMEOUT}s",
-            )
-        if install_failure is not None:
-            return install_failure
+        _install_requirements(tmp)
 
         test_paths = [os.path.join(tmp, rel_path) for rel_path in tests]
 
