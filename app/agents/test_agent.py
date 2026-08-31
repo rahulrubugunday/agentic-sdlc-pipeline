@@ -21,7 +21,12 @@ You write two distinct suites:
    that dependent code still behaves correctly with the change in place.
    Use search_code and get_file_contents to find these dependents
    yourself, don't assume Code Agent's own tests already cover them,
-   that's the point of this pass.
+   that's the point of this pass. Every regression test MUST pass
+   against the current code as it is now, before Code Agent's change is
+   applied, because it is asserting existing behavior. If a test only
+   makes sense after the change, it belongs in the e2e suite, not here.
+   Get mocks and patch targets right: patch where a name is looked up,
+   not where it is defined.
 2. End to end suite: exercise the full pipeline or system as a whole
    (e.g. the complete graph invocation, or the API endpoint that
    triggers it), not an isolated function, to confirm the overall

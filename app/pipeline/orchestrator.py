@@ -64,7 +64,7 @@ from app.sandbox.executor import execute
 
 MAX_CODE_ATTEMPTS = 3
 MAX_REVIEW_LOOPS = 2
-MAX_TEST_ATTEMPTS = 3
+MAX_TEST_ATTEMPTS = 4
 
 
 def parse_json(text: str) -> dict:
@@ -234,20 +234,34 @@ def _first_syntax_error(files: dict[str, str]) -> str | None:
 
 
 def format_test_self_heal_message(broken: dict) -> str:
-    sections = [
-        f"--- {suite_name} suite ---\n"
-        f"pytest return code: {result['returncode']}\n"
-        f"stdout:\n{result['stdout']}\n"
-        f"stderr:\n{result['stderr']}"
-        for suite_name, result in broken.items()
-    ]
+    sections = []
+    for suite_name, result in broken.items():
+        if result.get("invalid_baseline"):
+            why = (
+                f"Your {suite_name} suite fails against the CURRENT "
+                "unmodified code, before Code Agent's change is applied. A "
+                "regression suite must pass against the current code by "
+                "definition. Either it asserts behavior that does not "
+                "exist yet (move that to the e2e suite), or its mocks / "
+                "patches / imports are wrong. Correct it so it passes "
+                "against the current code."
+            )
+        else:
+            why = (
+                f"Your {suite_name} suite failed before any test could "
+                "run (a syntax error or other authoring bug in the file "
+                "itself, not a real test result). Fix what stops it from "
+                "executing without changing what it asserts."
+            )
+        sections.append(
+            f"--- {suite_name} suite ---\n{why}\n"
+            f"pytest return code: {result['returncode']}\n"
+            f"stdout:\n{result['stdout']}\n"
+            f"stderr:\n{result['stderr']}"
+        )
     return (
-        "Your test file(s) failed before any test could even run (a "
-        "syntax error or other authoring bug in the file itself, not a "
-        "real test result). Fix the file and resubmit the exact same "
-        "JSON shape as before with corrected content. Do not change what "
-        "behavior the tests assert, only fix what stops them from "
-        "executing.\n\n" + "\n\n".join(sections)
+        "Resubmit the exact same JSON shape as before with corrected test "
+        "content, addressing each issue below.\n\n" + "\n\n".join(sections)
     )
 
 
@@ -256,16 +270,23 @@ async def run_test_self_loop(
     code_files: dict, repo_dir: str,
     store=None, run_id: str | None = None, log_key: str = "test_self_loop_attempts",
 ) -> tuple[dict | None, dict | None, str]:
-    """Test Agent's self-heal loop. Only retries a pytest collection error
-    (returncode 2, or "error during collection" in stdout), which means
-    the test file never ran at all, that's an authoring bug in the test
-    file, not evidence about the product code. A genuine failing assertion
-    (returncode 1, the file did run) is passed through untouched, that is
-    exactly the signal Review Agent exists to judge.
+    """Test Agent's self-heal loop. Routes a test back to Test Agent, not
+    Review Agent, when the failure is the test's fault rather than the
+    change's:
+      - a pytest collection error (returncode 2 / "error during
+        collection"): the file never ran at all.
+      - a regression suite that fails against the UNMODIFIED repo: a
+        regression test that does not pass before the change is a bad
+        test by definition.
+    A regression suite that passes against the unmodified repo but fails
+    against Code Agent's change is a real regression and is passed
+    through untouched, that is exactly the signal Review Agent judges.
+    e2e tests are expected to fail pre-change, so they get only the
+    collection check.
 
-    Returns (parsed, results, last_raw_text). parsed/results are None if a
-    collection error persists after MAX_TEST_ATTEMPTS, the caller treats
-    that as a hard pipeline failure the same way run_code_self_loop does."""
+    Returns (parsed, results, last_raw_text). parsed/results are None if
+    the problem persists after MAX_TEST_ATTEMPTS, the caller treats that
+    as a hard pipeline failure the same way run_code_self_loop does."""
     attempts_log = []
 
     def log_attempt(entry: dict) -> None:
@@ -301,6 +322,22 @@ async def run_test_self_loop(
                 }
                 broken[suite_name] = results[suite_name]
                 continue
+            if suite_name == "regression":
+                # A regression test must pass against the unmodified repo,
+                # or it is a bad test (wrong assumption about existing
+                # behavior, broken mock), not evidence about the change.
+                # Route those back to Test Agent instead of letting Review
+                # Agent read them as a real regression and burn the
+                # Review->Code loop on an unfixable failure.
+                baseline = execute({}, tests, base_dir=repo_dir)
+                if not baseline.passed:
+                    results[suite_name] = {
+                        "passed": False, "returncode": baseline.returncode,
+                        "stdout": baseline.stdout, "stderr": baseline.stderr,
+                        "invalid_baseline": True,
+                    }
+                    broken[suite_name] = results[suite_name]
+                    continue
             r = execute(code_files, tests, base_dir=repo_dir)
             results[suite_name] = {
                 "passed": r.passed, "returncode": r.returncode,
@@ -309,9 +346,16 @@ async def run_test_self_loop(
             if r.returncode == 2 or "error during collection" in r.stdout.lower():
                 broken[suite_name] = results[suite_name]
 
+        _outcome = "ran"
+        if broken:
+            _outcome = (
+                "invalid_baseline"
+                if any(b.get("invalid_baseline") for b in broken.values())
+                else "collection_broken"
+            )
         log_attempt({
             "attempt": attempt,
-            "outcome": "collection_broken" if broken else "ran",
+            "outcome": _outcome,
             "broken_suites": list(broken),
         })
 
