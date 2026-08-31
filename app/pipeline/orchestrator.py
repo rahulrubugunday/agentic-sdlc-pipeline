@@ -71,12 +71,22 @@ def parse_json(text: str) -> dict:
     return json.loads(text.strip().strip("`").removeprefix("json").strip())
 
 
+_RULE = "-" * 60
+
+
 def _log(run_id: str | None, msg: str) -> None:
     """One line per pipeline stage / loop event, to stdout so Cloud Run
     ships it to Cloud Logging. Filter the console with textPayload:"[pipeline".
     No-ops when run_id is None (the standalone agent runners)."""
     if run_id:
         print(f"[pipeline {run_id[:8]}] {msg}", flush=True)
+
+
+def _stage(run_id: str | None, msg: str) -> None:
+    """A major stage boundary: a dashed rule then the stage line, so the
+    log stream reads as discrete stages."""
+    _log(run_id, _RULE)
+    _log(run_id, msg)
 
 
 def clone_repo(repo_full_name: str, dest_dir: str, ref: str = "main") -> None:
@@ -401,12 +411,12 @@ async def run_pipeline(run_id: str, issue: dict, code_ref: str = "main") -> dict
         "repo_full_name": issue["repo_full_name"],
     })
 
-    _log(run_id, f"start: {issue['repo_full_name']}#{issue['issue_number']} "
+    _stage(run_id, f"start: {issue['repo_full_name']}#{issue['issue_number']} "
                  f"{issue['issue_title']!r}")
     try:
         mcp_preflight()
 
-        _log(run_id, "context: searching the repo")
+        _stage(run_id, "context: searching the repo")
         context_output = await run_agent_json(
             build_context_agent(), f"context_{run_id}", format_context_message(issue)
         )
@@ -414,7 +424,7 @@ async def run_pipeline(run_id: str, issue: dict, code_ref: str = "main") -> dict
         _log(run_id, f"context: done, {len(context_output.get('relevant_files', []))} "
                      "relevant files")
 
-        _log(run_id, "requirements: parsing the issue into a spec")
+        _stage(run_id, "requirements: parsing the issue into a spec")
         requirements_output = await run_agent_json(
             build_requirements_agent(), f"requirements_{run_id}",
             format_requirements_message(issue, context_output)
@@ -422,7 +432,7 @@ async def run_pipeline(run_id: str, issue: dict, code_ref: str = "main") -> dict
         store.write_field(run_id, "requirements_output", requirements_output)
         _log(run_id, "requirements: done")
 
-        _log(run_id, "design: proposing an approach")
+        _stage(run_id, "design: proposing an approach")
         design_output = await run_agent_json(
             build_design_agent(), f"design_{run_id}",
             format_design_message(issue, context_output, requirements_output)
@@ -434,7 +444,7 @@ async def run_pipeline(run_id: str, issue: dict, code_ref: str = "main") -> dict
             clone_repo(issue["repo_full_name"], repo_dir, ref=code_ref)
             _log(run_id, "cloned target repo")
 
-            _log(run_id, "code: generating implementation and unit tests")
+            _stage(run_id, "code: generating implementation and unit tests")
             code_agent = build_code_agent()
             code_runner = InMemoryRunner(agent=code_agent, app_name=f"code_{run_id}")
             code_session = await code_runner.session_service.create_session(
@@ -459,7 +469,7 @@ async def run_pipeline(run_id: str, issue: dict, code_ref: str = "main") -> dict
             test_files_output = None
             test_results = None
             for review_attempt in range(1, MAX_REVIEW_LOOPS + 1):
-                _log(run_id, f"review round {review_attempt}/{MAX_REVIEW_LOOPS}")
+                _stage(run_id, f"review round {review_attempt}/{MAX_REVIEW_LOOPS}")
                 code_files = {f["path"]: f["content"] for f in code_output.get("files", [])}
 
                 _log(run_id, "test: writing regression + e2e suites")
@@ -518,7 +528,7 @@ async def run_pipeline(run_id: str, issue: dict, code_ref: str = "main") -> dict
 
             store.write_field(run_id, "final_review_output", review_output)
 
-            _log(run_id, "documentor: writing the ADR")
+            _stage(run_id, "documentor: writing the ADR")
             adr_markdown = await run_agent_once(
                 build_documentor_agent(), f"documentor_{run_id}",
                 format_documentor_message(
@@ -528,18 +538,18 @@ async def run_pipeline(run_id: str, issue: dict, code_ref: str = "main") -> dict
             store.write_field(run_id, "adr_markdown", adr_markdown)
             _log(run_id, "documentor: done")
 
-            _log(run_id, "deploy: creating branch, commit, and PR")
+            _stage(run_id, "deploy: creating branch, commit, and PR")
             deploy_output = await asyncio.to_thread(
                 deploy, issue, code_output, test_files_output, adr_markdown
             )
             store.write_field(run_id, "deploy_output", deploy_output)
             store.write_field(run_id, "status", "completed")
-            _log(run_id, f"COMPLETED, opened {deploy_output.get('pr_url')}")
+            _stage(run_id, f"COMPLETED, opened {deploy_output.get('pr_url')}")
 
     except Exception as e:
         store.write_field(run_id, "status", "failed")
         store.write_field(run_id, "error", str(e))
-        _log(run_id, f"FAILED: {e}")
+        _stage(run_id, f"FAILED: {e}")
         raise
 
     return store.read_run(run_id)
