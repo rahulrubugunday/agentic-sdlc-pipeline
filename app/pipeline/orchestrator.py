@@ -71,6 +71,14 @@ def parse_json(text: str) -> dict:
     return json.loads(text.strip().strip("`").removeprefix("json").strip())
 
 
+def _log(run_id: str | None, msg: str) -> None:
+    """One line per pipeline stage / loop event, to stdout so Cloud Run
+    ships it to Cloud Logging. Filter the console with textPayload:"[pipeline".
+    No-ops when run_id is None (the standalone agent runners)."""
+    if run_id:
+        print(f"[pipeline {run_id[:8]}] {msg}", flush=True)
+
+
 def clone_repo(repo_full_name: str, dest_dir: str, ref: str = "main") -> None:
     pat = load_github_pat()
     url = f"https://x-access-token:{pat}@github.com/{repo_full_name}.git"
@@ -198,6 +206,7 @@ async def run_code_self_loop(
             parsed = parse_json(text)
         except (json.JSONDecodeError, AttributeError):
             log_attempt({"attempt": attempt, "outcome": "malformed_json", "raw_text": text})
+            _log(run_id, f"code: self-loop attempt {attempt} -> malformed_json")
             if attempt == MAX_CODE_ATTEMPTS:
                 return None, text
             text = await send_turn(runner, session_id, JSON_FORMAT_RETRY_MESSAGE)
@@ -205,6 +214,8 @@ async def run_code_self_loop(
         files = {f["path"]: f["content"] for f in parsed.get("files", [])}
         tests = {t["path"]: t["content"] for t in parsed.get("tests", [])}
         result = execute(files, tests, base_dir=repo_dir)
+        _log(run_id, f"code: self-loop attempt {attempt} -> "
+                     f"{'tests_passed' if result.passed else 'tests_failed'}")
         log_attempt({
             "attempt": attempt,
             "outcome": "tests_passed" if result.passed else "tests_failed",
@@ -358,6 +369,8 @@ async def run_test_self_loop(
             "outcome": _outcome,
             "broken_suites": list(broken),
         })
+        _log(run_id, f"test: self-heal attempt {attempt} -> {_outcome}"
+                     + (f" {list(broken)}" if broken else ""))
 
         if not broken:
             return parsed, results, text
@@ -388,29 +401,40 @@ async def run_pipeline(run_id: str, issue: dict, code_ref: str = "main") -> dict
         "repo_full_name": issue["repo_full_name"],
     })
 
+    _log(run_id, f"start: {issue['repo_full_name']}#{issue['issue_number']} "
+                 f"{issue['issue_title']!r}")
     try:
         mcp_preflight()
 
+        _log(run_id, "context: searching the repo")
         context_output = await run_agent_json(
             build_context_agent(), f"context_{run_id}", format_context_message(issue)
         )
         store.write_field(run_id, "context_output", context_output)
+        _log(run_id, f"context: done, {len(context_output.get('relevant_files', []))} "
+                     "relevant files")
 
+        _log(run_id, "requirements: parsing the issue into a spec")
         requirements_output = await run_agent_json(
             build_requirements_agent(), f"requirements_{run_id}",
             format_requirements_message(issue, context_output)
         )
         store.write_field(run_id, "requirements_output", requirements_output)
+        _log(run_id, "requirements: done")
 
+        _log(run_id, "design: proposing an approach")
         design_output = await run_agent_json(
             build_design_agent(), f"design_{run_id}",
             format_design_message(issue, context_output, requirements_output)
         )
         store.write_field(run_id, "design_output", design_output)
+        _log(run_id, "design: done")
 
         with tempfile.TemporaryDirectory() as repo_dir:
             clone_repo(issue["repo_full_name"], repo_dir, ref=code_ref)
+            _log(run_id, "cloned target repo")
 
+            _log(run_id, "code: generating implementation and unit tests")
             code_agent = build_code_agent()
             code_runner = InMemoryRunner(agent=code_agent, app_name=f"code_{run_id}")
             code_session = await code_runner.session_service.create_session(
@@ -426,15 +450,19 @@ async def run_pipeline(run_id: str, issue: dict, code_ref: str = "main") -> dict
             )
             if code_output is None:
                 store.write_field(run_id, "status", "failed_code_self_loop")
+                _log(run_id, "code: FAILED, self-loop exhausted")
                 return store.read_run(run_id)
             store.write_field(run_id, "code_output", code_output)
+            _log(run_id, f"code: done, {len(code_output.get('files', []))} files")
 
             review_output = None
             test_files_output = None
             test_results = None
             for review_attempt in range(1, MAX_REVIEW_LOOPS + 1):
+                _log(run_id, f"review round {review_attempt}/{MAX_REVIEW_LOOPS}")
                 code_files = {f["path"]: f["content"] for f in code_output.get("files", [])}
 
+                _log(run_id, "test: writing regression + e2e suites")
                 test_agent = build_test_agent()
                 test_runner = InMemoryRunner(agent=test_agent, app_name=f"test_{run_id}_{review_attempt}")
                 test_session = await test_runner.session_service.create_session(
@@ -451,19 +479,24 @@ async def run_pipeline(run_id: str, issue: dict, code_ref: str = "main") -> dict
                 )
                 if test_files_output is None:
                     store.write_field(run_id, "status", "failed_test_self_loop")
+                    _log(run_id, "test: FAILED, self-heal exhausted")
                     return store.read_run(run_id)
                 store.write_field(run_id, f"test_output_attempt_{review_attempt}", test_results)
+                _log(run_id, "test: suites ran")
 
+                _log(run_id, "review: critiquing the change")
                 review_output = await run_agent_json(
                     build_review_agent(), f"review_{run_id}_{review_attempt}",
                     format_review_message(issue, requirements_output, design_output, code_output, test_results)
                 )
                 store.write_field(run_id, f"review_output_attempt_{review_attempt}", review_output)
+                _log(run_id, f"review: verdict {review_output.get('verdict')}")
 
                 if review_output.get("verdict") == "APPROVE":
                     break
 
                 if review_attempt < MAX_REVIEW_LOOPS:
+                    _log(run_id, "review: requested changes, routing back to Code Agent")
                     feedback_text = await send_turn(
                         code_runner, code_session.id,
                         format_review_feedback_message(review_output)
@@ -475,14 +508,17 @@ async def run_pipeline(run_id: str, issue: dict, code_ref: str = "main") -> dict
                     )
                     if code_output is None:
                         store.write_field(run_id, "status", "failed_code_self_loop_after_review")
+                        _log(run_id, "code: FAILED after review feedback")
                         return store.read_run(run_id)
                     store.write_field(run_id, "code_output", code_output)
                 else:
                     store.write_field(run_id, "status", "failed_review_loop_exhausted")
+                    _log(run_id, "review: FAILED, loop exhausted without approval")
                     return store.read_run(run_id)
 
             store.write_field(run_id, "final_review_output", review_output)
 
+            _log(run_id, "documentor: writing the ADR")
             adr_markdown = await run_agent_once(
                 build_documentor_agent(), f"documentor_{run_id}",
                 format_documentor_message(
@@ -490,16 +526,20 @@ async def run_pipeline(run_id: str, issue: dict, code_ref: str = "main") -> dict
                 )
             )
             store.write_field(run_id, "adr_markdown", adr_markdown)
+            _log(run_id, "documentor: done")
 
+            _log(run_id, "deploy: creating branch, commit, and PR")
             deploy_output = await asyncio.to_thread(
                 deploy, issue, code_output, test_files_output, adr_markdown
             )
             store.write_field(run_id, "deploy_output", deploy_output)
             store.write_field(run_id, "status", "completed")
+            _log(run_id, f"COMPLETED, opened {deploy_output.get('pr_url')}")
 
     except Exception as e:
         store.write_field(run_id, "status", "failed")
         store.write_field(run_id, "error", str(e))
+        _log(run_id, f"FAILED: {e}")
         raise
 
     return store.read_run(run_id)
