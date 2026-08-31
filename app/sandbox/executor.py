@@ -14,12 +14,42 @@ import tempfile
 from dataclasses import dataclass
 
 
+PIP_INSTALL_TIMEOUT = 240
+
+
 @dataclass
 class ExecutionResult:
     passed: bool
     returncode: int
     stdout: str
     stderr: str
+
+
+def _install_requirements(tmp: str) -> ExecutionResult | None:
+    """The generated code often imports third-party packages the pipeline
+    container does not have (pypdf, requests, ...). If the sandboxed repo
+    carries a requirements.txt (the repo's own, plus whatever Code Agent
+    added), install it so imports resolve. Returns an ExecutionResult on
+    failure, None on success or when there is nothing to install.
+
+    Installs into the container's site-packages, not a per-call venv: one
+    pipeline run at a time (webhook dedupe), instances are ephemeral, and
+    pip skips already-satisfied packages so repeat calls in a run are
+    cheap.
+    """
+    req = os.path.join(tmp, "requirements.txt")
+    if not os.path.isfile(req):
+        return None
+    proc = subprocess.run(
+        ["python3", "-m", "pip", "install", "--quiet", "--no-input", "-r", req],
+        capture_output=True, text=True, timeout=PIP_INSTALL_TIMEOUT,
+    )
+    if proc.returncode != 0:
+        return ExecutionResult(
+            passed=False, returncode=proc.returncode,
+            stdout=proc.stdout, stderr=f"pip install failed:\n{proc.stderr[-2000:]}",
+        )
+    return None
 
 
 def execute(
@@ -29,7 +59,8 @@ def execute(
     timeout: int = 60,
 ) -> ExecutionResult:
     """Writes files and tests into a fresh temp dir (seeded from base_dir if
-    given) and runs pytest against the test files there.
+    given), installs the repo's requirements, and runs pytest against the
+    test files there.
 
     files: relative path -> full file content, the code under test.
     tests: relative path -> full file content, the test files to run.
@@ -45,6 +76,16 @@ def execute(
             os.makedirs(os.path.dirname(full_path), exist_ok=True)
             with open(full_path, "w") as f:
                 f.write(content)
+
+        try:
+            install_failure = _install_requirements(tmp)
+        except subprocess.TimeoutExpired:
+            return ExecutionResult(
+                passed=False, returncode=-1, stdout="",
+                stderr=f"pip install timed out after {PIP_INSTALL_TIMEOUT}s",
+            )
+        if install_failure is not None:
+            return install_failure
 
         test_paths = [os.path.join(tmp, rel_path) for rel_path in tests]
 

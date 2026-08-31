@@ -1,11 +1,8 @@
 import os
 
 from google.adk.agents import LlmAgent
-from google.adk.tools.mcp_tool import McpToolset
-from mcp import StdioServerParameters
 
-REPO_ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-GITHUB_MCP_ENV_FILE = os.path.join(REPO_ROOT, ".github-mcp.env")
+from app.agents.github_mcp import build_github_toolset
 
 MODEL = os.environ.get("CODE_AGENT_MODEL", "gemini-3.5-flash-lite")
 
@@ -21,6 +18,12 @@ You have one tool, get_file_contents. Use it to read the current full
 content of any file Design Agent listed in file_changes, before proposing
 a new version of it, so your output is a real edit of the real file, not
 a guess. Do not search the repository for other files.
+
+If your implementation needs a third-party package the repo does not
+already depend on, add it to requirements.txt and include the full
+updated requirements.txt in your "files". The test sandbox installs
+requirements.txt before running, so an import of an uninstalled package
+will fail there.
 
 You must also write unit tests for the behavior you implemented. Rules
 for tests, both are hard requirements:
@@ -49,20 +52,7 @@ Respond with ONLY a JSON object, no other text, in exactly this shape:
 
 
 def build_code_agent() -> LlmAgent:
-    github_toolset = McpToolset(
-        connection_params=StdioServerParameters(
-            command="docker",
-            args=[
-                "run",
-                "-i",
-                "--rm",
-                "--env-file",
-                GITHUB_MCP_ENV_FILE,
-                "ghcr.io/github/github-mcp-server",
-            ],
-        ),
-        tool_filter=["get_file_contents"],
-    )
+    github_toolset = build_github_toolset(["get_file_contents"])
 
     return LlmAgent(
         name="code_agent",
