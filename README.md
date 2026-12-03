@@ -1,6 +1,6 @@
 # Agentic SDLC Pipeline
 
-Label a GitHub issue `agent-ready`. An 8-agent pipeline takes it from
+Label a GitHub issue `agent-ready`. Seven agents and a deploy step take it from
 there with no manual steps in between: reads the repo, writes a spec,
 proposes a design, implements it, tests it, reviews it, documents it, and
 opens a pull request linked back to the original issue.
@@ -31,7 +31,7 @@ flowchart TD
     healCheck -- yes --> review["Review Agent"]
     review -- REQUEST_CHANGES --> code
     review -- APPROVE --> doc["Documentor Agent"]
-    doc --> deploy["Deploy Agent"]
+    doc --> deploy["Deploy step (plain code)"]
     deploy --> pr["Pull request opened, linked to issue"]
 ```
 
@@ -55,45 +55,42 @@ Three feedback loops keep this from being a straight line:
 
 ## Tech stack
 
-**In active use:**
-- **Google Agent Development Kit (ADK)** — every agent is an ADK
-  `LlmAgent`, orchestrated through ADK's runner and session service.
-  `McpToolset` (ADK's native MCP integration) is how Context Agent, Test
-  Agent, and Deploy Agent reach the GitHub MCP server.
-- **Gemini API** — all 8 agents run on `gemini-flash-lite-latest` via a
-  free-tier Google AI Studio key. Each agent's model is overridable per
-  agent through an env var (e.g. `REVIEW_AGENT_MODEL`).
-- **GitHub MCP server** — used for repo search/read (Context, Test
-  Agents) and branch/commit/PR creation (Deploy Agent), instead of custom
-  GitHub API integration.
+- **Google Agent Development Kit (ADK):** each of the seven agents is an
+  ADK `LlmAgent`. The orchestrator is a sequential async Python function.
+- **Gemini 3.5 flash-lite:** the default for every agent, overridable per
+  agent through an env var (for example `REVIEW_AGENT_MODEL`). The cloud
+  deployment used Vertex AI.
+- **GitHub MCP server:** repo search and read for the Context, Design,
+  Code and Test agents.
+- **Deploy step:** plain git and one GitHub REST call
+  (`app/pipeline/deployer.py`).
+- **Cloud Run and Firestore:** the cloud deployment target. Runs are
+  stored in the `pipeline_runs` collection. Locally they are JSON files.
 
-**Designed for, not yet deployed** (see Roadmap below):
-- **Cloud Run** — the intended host, scales to zero, gives a public
-  HTTPS endpoint for the webhook. A `Dockerfile` is ready.
-- **Firestore (Native mode)** — the intended shared state store for run
-  records across stateless Cloud Run instances.
+## Example pull requests
 
-## Status
+Opened by the pipeline on a public repo:
 
-The full pipeline is built and has run end to end against a real GitHub
-issue, producing a real, reviewed, documented pull request:
-[rahulrubugunday/sdlc-agent-demo#9](https://github.com/rahulrubugunday/sdlc-agent-demo/pull/9).
+- [Theme toggle](https://github.com/rahulrubugunday/agentic-job-tracker/pull/8)
+- [Resume upload and parsing](https://github.com/rahulrubugunday/agentic-job-tracker/pull/10)
+- [UI header](https://github.com/rahulrubugunday/agentic-job-tracker/pull/12)
+
+## Known limitations
+
+- The pipeline has no automated tests or evals of its own, and no CI.
+- Generated code runs in a subprocess inside the service container and
+  inherits its environment, including secrets. Do not point it at
+  untrusted issues.
+- Review Agent can approve even when generated test suites fail.
+- Webhook dedupe is held in memory, per instance.
+- Sandbox dependencies (`sandbox-requirements.txt`) are specific to one
+  target repo.
 
 ## Roadmap
 
-- **Deploy to Cloud Run with Firestore as the shared run store.**
-  Currently runs locally with a JSON file store
-  (`app/pipeline/run_store.py`) behind the same read/write interface
-  Firestore would have, so swapping it in later won't touch callers.
-  `Dockerfile` is already in place for the Cloud Run side.
-- **Cost-tiered model selection.** Gemini Pro for Design and Review
-  Agent specifically, where stronger reasoning matters most
-  (architectural tradeoffs, catching subtle bugs), Flash everywhere else.
-  Each agent's model is already overridable per agent through an env var.
-- **Isolated per-run execution sandbox.** Move Code and Test Agent's
-  sandbox execution from a local subprocess to a dedicated Cloud Run job
-  per run. `app/sandbox/executor.py` exposes `execute(files, tests) ->
-  results` as the swap point.
+- Isolated per-run execution sandbox, swapped in behind
+  `execute(files, tests)` in `app/sandbox/executor.py`.
+- A stronger model for the Design and Review agents.
 
 ## Running locally
 
@@ -129,9 +126,9 @@ app/
   agents/              One file per agent, plus a standalone run_*.py
                         tester and fixtures for each
   pipeline/
-    orchestrator.py     Wires all 8 agents together, both feedback loops
-                         plus the Test Agent self-heal loop
-    run_store.py        Shared run state (local JSON, Firestore-shaped)
+    orchestrator.py     Runs the agents and all three feedback loops
+    run_store.py        Run state (local JSON or Firestore)
+    deployer.py         Branch, commit, push, open the PR
   sandbox/
     executor.py         execute(files, tests) -> results, the subprocess
                          sandbox boundary

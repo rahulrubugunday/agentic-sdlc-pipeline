@@ -10,7 +10,7 @@ file.
 - A Gemini API key: https://aistudio.google.com (free tier)
 - A GitHub Personal Access Token with `repo` scope, for whichever repo
   you want the pipeline to act on
-- Docker running is optional. Context Agent and Deploy Agent talk to the
+- Docker running is optional. The agents that read the repo talk to the
   GitHub MCP server through a `github-mcp-server` binary if one is on
   PATH, else they fall back to `docker run ghcr.io/github/github-mcp-server`.
   So a fresh clone with Docker running works with no extra install. The
@@ -96,13 +96,9 @@ README.md for that.
 
 ## Deploy to GCP (Cloud Run + Firestore)
 
-This is done. The live service is:
-
-    https://sdlc-agent-7n27zrsqca-ue.a.run.app
-
-Project `sdlc-agent-rr-2026`, region `us-east1`, Firestore Native mode,
-`RUN_STORE_BACKEND=firestore`. The steps below are the record of how it
-was set up, and what to re-run to redeploy.
+Region `us-east1`, Firestore Native mode,
+`RUN_STORE_BACKEND=firestore`. Replace `YOUR_PROJECT_ID`,
+`YOUR_PROJECT_NUMBER` and `YOUR_SERVICE_URL` below with your own.
 
 Everything in the local sections above still works without any of this,
 it is the always-on alternative to a local server plus tunnel.
@@ -110,15 +106,16 @@ it is the always-on alternative to a local server plus tunnel.
 ### GCP project and APIs
 
 ```bash
-gcloud projects create sdlc-agent-rr-2026 --name="SDLC Agent"
-gcloud config set project sdlc-agent-rr-2026
-gcloud billing projects link sdlc-agent-rr-2026 --billing-account=YOUR_BILLING_ACCOUNT_ID
+gcloud projects create YOUR_PROJECT_ID --name="SDLC Agent"
+gcloud config set project YOUR_PROJECT_ID
+gcloud billing projects link YOUR_PROJECT_ID --billing-account=YOUR_BILLING_ACCOUNT_ID
 
 gcloud services enable \
   run.googleapis.com \
   firestore.googleapis.com \
   cloudbuild.googleapis.com \
-  artifactregistry.googleapis.com
+  artifactregistry.googleapis.com \
+  aiplatform.googleapis.com
 ```
 
 ### Firestore (Native mode)
@@ -129,9 +126,9 @@ gcloud firestore databases create --location=us-east1
 
 ### Deploy to Cloud Run
 
-The service needs six env vars: `GOOGLE_CLOUD_PROJECT`,
-`RUN_STORE_BACKEND=firestore`, `GOOGLE_GENAI_USE_VERTEXAI=FALSE`, plus
-`GOOGLE_API_KEY`, `GITHUB_WEBHOOK_SECRET`, `GITHUB_PERSONAL_ACCESS_TOKEN`
+The service needs these env vars: `GOOGLE_CLOUD_PROJECT`,
+`RUN_STORE_BACKEND=firestore`, `GOOGLE_GENAI_USE_VERTEXAI=TRUE`,
+`GOOGLE_CLOUD_LOCATION=global`, `PIPELINE_PACE_SECONDS=0`, plus `GITHUB_WEBHOOK_SECRET`, `GITHUB_PERSONAL_ACCESS_TOKEN`
 from `.env` and `.github-mcp.env`. Put them in an `env.yaml` outside the
 repo (so it is not in the build upload) and deploy:
 
@@ -141,7 +138,7 @@ gcloud run deploy sdlc-agent \
   --region us-east1 \
   --allow-unauthenticated \
   --no-cpu-throttling \
-  --cpu=1 --memory=2Gi --timeout=3600 --max-instances=3 \
+  --cpu=1 --memory=4Gi --timeout=3600 --max-instances=3 \
   --env-vars-file=/path/outside/repo/env.yaml
 ```
 
@@ -153,16 +150,19 @@ Dockerfile, which copies the `github-mcp-server` binary out of
 ### Grant the Cloud Run service account Firestore access
 
 ```bash
-gcloud projects add-iam-policy-binding sdlc-agent-rr-2026 \
-  --member="serviceAccount:157625275845-compute@developer.gserviceaccount.com" \
+gcloud projects add-iam-policy-binding YOUR_PROJECT_ID \
+  --member="serviceAccount:YOUR_PROJECT_NUMBER-compute@developer.gserviceaccount.com" \
   --role="roles/datastore.user" --condition=None
 ```
+
+The service account also needs permission to call Vertex AI
+(`roles/aiplatform.user`).
 
 ### Register the webhook
 
 On the target repo: Settings > Webhooks > Add webhook
 
-- Payload URL: `https://sdlc-agent-7n27zrsqca-ue.a.run.app/webhook/github`
+- Payload URL: `https://YOUR_SERVICE_URL/webhook/github`
 - Content type: `application/json`
 - Secret: your `GITHUB_WEBHOOK_SECRET`
 - Events: "Issues" only
