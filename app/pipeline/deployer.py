@@ -76,7 +76,11 @@ def deploy(issue: dict, code_output: dict, test_files_output: dict | None,
     branch = f"fix/issue-{number}-{_slug(title)}"
 
     files = {f["path"]: f["content"] for f in code_output.get("files", [])}
-    for key in ("regression_tests", "e2e_tests", "tests"):
+    # Code Agent's unit tests are in its own output, Test Agent's two
+    # suites are in the other.
+    for t in code_output.get("tests", []):
+        files[t["path"]] = t["content"]
+    for key in ("regression_tests", "e2e_tests"):
         for t in (test_files_output or {}).get(key, []) or []:
             files[t["path"]] = t["content"]
     if not files:

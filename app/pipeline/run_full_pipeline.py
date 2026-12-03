@@ -17,14 +17,15 @@ import uuid
 import requests
 from dotenv import load_dotenv
 
-from app.pipeline.orchestrator import run_pipeline, _load_github_pat
+from app.agents.github_mcp import load_github_pat
+from app.pipeline.orchestrator import run_pipeline
 from app.pipeline.run_store import get_run_store
 
 load_dotenv()
 
 
 async def fetch_issue(repo_full_name: str, issue_number: int) -> dict:
-    pat = _load_github_pat()
+    pat = load_github_pat()
     resp = requests.get(
         f"https://api.github.com/repos/{repo_full_name}/issues/{issue_number}",
         headers={"Authorization": f"Bearer {pat}", "Accept": "application/vnd.github+json"},
@@ -48,7 +49,8 @@ async def main() -> None:
     parser.add_argument("--issue", required=True, type=int)
     args = parser.parse_args()
 
-    if not os.environ.get("GOOGLE_API_KEY"):
+    use_vertex = os.environ.get("GOOGLE_GENAI_USE_VERTEXAI", "").upper() == "TRUE"
+    if not use_vertex and not os.environ.get("GOOGLE_API_KEY"):
         print(
             "GOOGLE_API_KEY is not set. Get a free key from https://aistudio.google.com "
             "and export it before running this script.",
