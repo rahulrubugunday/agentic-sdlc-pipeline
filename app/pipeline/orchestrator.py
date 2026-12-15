@@ -39,13 +39,17 @@ def find_problem(before: ExecutionResult, after: ExecutionResult, changed: list[
     broken = sorted(f for f in after.failures if f.split("::")[0] in changed)
     if broken:
         return f"Tests you added or changed fail: {', '.join(broken)}\n\n{after.output}"
-    # Failures that already existed before the change are not the coder's.
-    if (after.returncode == before.returncode and after.failures
-            and after.failures <= before.failures):
-        return None
     if after.returncode == NO_TESTS:
         return "pytest collected no tests."
-    new = ", ".join(sorted(after.failures - before.failures))
+    # Failures that already existed before the change are not the coder's. A
+    # file that could not load before has unknown results, so all of it counts.
+    unloadable = {f for f in before.failures if "::" not in f}
+    new_failures = {
+        f for f in after.failures - before.failures if f.split("::")[0] not in unloadable
+    }
+    if after.returncode == 1 and after.failures and not new_failures:
+        return None
+    new = ", ".join(sorted(new_failures))
     return f"Tests fail. New failures: {new or 'see output'}\n\n{after.output}"
 
 
@@ -112,12 +116,15 @@ async def run_pipeline(run_id: str, issue: dict, dry_run: bool = False) -> dict:
             before = await asyncio.to_thread(execute, repo_dir)
             store.write_field(run_id, "baseline_tests", before.output)
 
-            coder = Conversation(build_coder(repo_dir), max_llm_calls=MAX_CODER_CALLS, log=log)
+            failing = {f.split("::")[0] for f in before.failures}
+            coder = Conversation(
+                build_coder(repo_dir, failing), max_llm_calls=MAX_CODER_CALLS, log=log
+            )
             message = _issue_text(issue)
             if before.failures:
                 message += (
-                    "\n\nThese tests already fail before any change. Leave them alone:\n"
-                    + "\n".join(sorted(before.failures))
+                    "\n\nThese test files already fail before any change. run_tests "
+                    "skips them, leave them alone:\n" + "\n".join(sorted(failing))
                 )
             rounds = []
             status = "failed_tests"
@@ -129,6 +136,10 @@ async def run_pipeline(run_id: str, issue: dict, dry_run: bool = False) -> dict:
                     # Whatever it wrote may still be good, so verify it.
                     log(f"round {number}: coder hit the call limit")
                     summary = "Stopped at the model call limit."
+                # Rewriting a test that already failed is never part of the job.
+                restored = workspace.restore(repo_dir, failing)
+                if restored:
+                    log(f"round {number}: undid edits to failing tests {restored}")
                 changed = workspace.changed_files(repo_dir)
                 if not changed and summary.lstrip().startswith("NO_CHANGE"):
                     store.write_field(run_id, "reason", summary)
@@ -146,12 +157,19 @@ async def run_pipeline(run_id: str, issue: dict, dry_run: bool = False) -> dict:
                     message = f"Verification failed, fix it.\n\n{problem}"
                     continue
 
+                store.write_field(run_id, "rounds", rounds)
                 log(f"round {number}: tests verified, reviewing")
-                reviewer = Conversation(build_reviewer(repo_dir), max_llm_calls=15, log=log)
-                review = Review.model_validate_json(await reviewer.send(
-                    f"{_issue_text(issue)}\n\n--- Diff ---\n{workspace.diff(repo_dir)}\n\n"
-                    f"--- Test output ---\n{after.output}"
-                ))
+                reviewer = Conversation(build_reviewer(repo_dir), max_llm_calls=25, log=log)
+                try:
+                    review = Review.model_validate_json(await reviewer.send(
+                        f"{_issue_text(issue)}\n\n--- Diff ---\n{workspace.diff(repo_dir)}\n\n"
+                        f"--- Test output ---\n{after.output}"
+                    ))
+                except LlmCallsLimitExceededError:
+                    review = Review(
+                        verdict="REQUEST_CHANGES",
+                        feedback="The review did not finish. Recheck the diff against the issue.",
+                    )
                 record["review"] = review.model_dump()
                 store.write_field(run_id, "rounds", rounds)
                 log(f"round {number}: {review.verdict}")

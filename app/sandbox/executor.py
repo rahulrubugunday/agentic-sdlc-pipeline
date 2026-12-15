@@ -85,8 +85,8 @@ def _python_for(repo: str, home: str) -> str:
     return python
 
 
-def execute(repo_dir: str, timeout: int = TEST_TIMEOUT) -> ExecutionResult:
-    """Runs pytest over a copy of repo_dir."""
+def execute(repo_dir: str, timeout: int = TEST_TIMEOUT, ignore=()) -> ExecutionResult:
+    """Runs pytest over a copy of repo_dir, skipping the files in `ignore`."""
     with tempfile.TemporaryDirectory() as tmp:
         work, home = os.path.join(tmp, "repo"), os.path.join(tmp, "home")
         os.mkdir(home)
@@ -99,7 +99,8 @@ def execute(repo_dir: str, timeout: int = TEST_TIMEOUT) -> ExecutionResult:
             proc = subprocess.run(
                 [python, "-m", "pytest", "-q", "-rfE", "-p", "no:cacheprovider",
                  # One broken test file must not stop the rest from running.
-                 "--continue-on-collection-errors"],
+                 "--continue-on-collection-errors",
+                 *(f"--ignore={path}" for path in sorted(ignore))],
                 cwd=work, env=env, capture_output=True, text=True, timeout=timeout,
             )
         except subprocess.TimeoutExpired:

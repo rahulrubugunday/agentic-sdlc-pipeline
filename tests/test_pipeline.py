@@ -44,9 +44,18 @@ def test_verification_rules():
     assert find(result(0), result(0), changed) is None
     assert find(result(1, "t::old"), result(1, "t::old"), changed) is None
     assert "t::new" in find(result(1, "t::old"), result(1, "t::old", "t::new"), changed)
+    assert find(result(1, "test_old.py"), result(1, "test_old.py::t"), changed) is None
     assert "test_a.py" in find(result(1, "test_a.py"), result(1, "test_a.py"), changed)
     assert find(result(0), result(0), ["a.py"])
     assert find(result(0), result(0), [])
+
+
+def test_restore_undoes_only_listed_files(tmp_path):
+    make_repo(tmp_path / "repo", {"test_old.py": "old", "a.py": "old"})
+    for name in ("test_old.py", "a.py"):
+        (tmp_path / "repo" / name).write_text("new")
+    assert workspace.restore(str(tmp_path / "repo"), {"test_old.py"}) == ["test_old.py"]
+    assert workspace.changed_files(str(tmp_path / "repo")) == ["a.py"]
 
 
 def test_removals_are_rejected():

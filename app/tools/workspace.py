@@ -43,6 +43,14 @@ def diff(root: str) -> str:
     return git(["diff", "--cached"], cwd=root)
 
 
+def restore(root: str, paths: set[str]) -> list[str]:
+    """Undoes changes to those of `paths` that were changed."""
+    touched = sorted(paths.intersection(changed_files(root)))
+    if touched:
+        git(["checkout", "HEAD", "--", *touched], cwd=root)
+    return touched
+
+
 def resolve(root: str, path: str, writing: bool = False) -> str:
     root = os.path.realpath(root)
     full = os.path.realpath(os.path.join(root, path))

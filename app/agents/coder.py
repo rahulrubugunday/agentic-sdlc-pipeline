@@ -35,11 +35,11 @@ alternatives you rejected, and any risk a reviewer should know about.
 """
 
 
-def build_coder(repo_dir: str) -> LlmAgent:
+def build_coder(repo_dir: str, hidden_tests: set[str]) -> LlmAgent:
     async def run_tests() -> dict:
         """Run the repository's test suite against your current changes."""
         try:
-            result = await asyncio.to_thread(execute, repo_dir)
+            result = await asyncio.to_thread(execute, repo_dir, ignore=hidden_tests)
         except RuntimeError as e:
             return {"error": str(e)}
         return {"returncode": result.returncode, "output": result.output}

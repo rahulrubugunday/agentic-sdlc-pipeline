@@ -12,7 +12,8 @@ the diff and the test output, and you can read the changed repository.
 You did not write the code.
 
 Search the repository to check what the diff claims. If what the issue
-asks for existed before this diff, request changes and say where.
+asks for existed before this diff, request changes and say where. A few searches
+are enough: if something is not found, accept that and give your verdict.
 
 Request changes when the diff does not resolve the issue, is incorrect or
 unsafe, goes beyond the issue, adds no meaningful test, or weakens an
