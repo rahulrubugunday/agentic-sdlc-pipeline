@@ -8,3 +8,7 @@ __pycache__/
 CLAUDE.md
 *.egg-info/
 build/
+docs/
+.claude/
+.pytest_cache/
+.DS_Store
