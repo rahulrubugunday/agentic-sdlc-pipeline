@@ -61,6 +61,14 @@ gcloud run deploy sdlc-agent --source . --region us-east1 \
 Cloud Run's disk is in memory, so a heavy target repo may not fit. This
 deployment has not been tested since the simplification.
 
+## Logs
+
+The console shows one line per stage and tool call. Set
+`SDLC_LOG_LEVEL=DEBUG` to see everything on the console too. Every local run
+also writes a full log, including tool results, test output and model
+prompts, to `.run_store/<run id>.log`. These files can contain repo code and
+issue text, so keep them private. The path is printed when a run ends.
+
 ## Test the pipeline itself
 
 ```bash

@@ -38,6 +38,12 @@ def changed_files(root: str) -> list[str]:
     return git(["diff", "--cached", "--name-only"], cwd=root).split()
 
 
+def tree_id(root: str) -> str:
+    """Identifies the exact working tree content, ignoring git ignored files."""
+    git(["add", "-A"], cwd=root)
+    return git(["write-tree"], cwd=root).strip()
+
+
 def diff(root: str) -> str:
     git(["add", "-A"], cwd=root)
     return git(["diff", "--cached"], cwd=root)

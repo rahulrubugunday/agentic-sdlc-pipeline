@@ -9,10 +9,12 @@ import asyncio
 import json
 import os
 import re
+import time
 import tempfile
 
 from google.adk.agents.invocation_context import LlmCallsLimitExceededError
 
+from app import logs
 from app.agents.coder import build_coder
 from app.agents.common import Conversation
 from app.agents.reviewer import Review, build_reviewer
@@ -20,7 +22,7 @@ from app.agents.writer import build_writer
 from app.config import github_token
 from app.pipeline.deployer import publish
 from app.pipeline.run_store import get_run_store
-from app.sandbox.executor import NO_TESTS, ExecutionResult, execute
+from app.sandbox.executor import NO_TESTS, ExecutionResult, Runner
 from app.tools import workspace
 
 MAX_ROUNDS = 3
@@ -116,13 +118,30 @@ async def run_pipeline(run_id: str, issue: dict, dry_run: bool = False) -> dict:
         "repo_full_name": issue["repo_full_name"],
     })
 
-    def log(message: str) -> None:
-        # Cloud Logging filter: textPayload:"[pipeline"
-        print(f"[pipeline {run_id[:8]}] {message}", flush=True)
+    # Cloud Logging filter: textPayload:"[pipeline"
+    logger = logs.run_logger(run_id)
+    log = logger.info
+
+    stats = {"seconds": {}, "tokens": {}, "tests": {}}
+    last = [time.monotonic()]
+
+    def lap(name: str) -> None:
+        """Charges the time since the previous lap to a stage."""
+        now = time.monotonic()
+        stats["seconds"][name] = round(stats["seconds"].get(name, 0) + now - last[0], 1)
+        last[0] = now
+
+    def count(name: str, conversation) -> None:
+        used = stats["tokens"].setdefault(name, [0, 0])
+        used[0] += conversation.tokens[0]
+        used[1] += conversation.tokens[1]
 
     def finish(status: str) -> dict:
+        lap("other")
+        store.write_field(run_id, "stats", stats)
+        log(f"time {stats['seconds']} | tokens in/out {stats['tokens']} | tests {stats['tests']}")
         store.write_field(run_id, "status", status)
-        log(status)
+        (logger.info if status in ("completed", "dry_run", "no_change") else logger.warning)(status)
         return store.read_run(run_id)
 
     try:
@@ -130,13 +149,16 @@ async def run_pipeline(run_id: str, issue: dict, dry_run: bool = False) -> dict:
         with tempfile.TemporaryDirectory() as repo_dir:
             log(f"cloning {issue['repo_full_name']}")
             await asyncio.to_thread(workspace.clone, issue["repo_full_name"], repo_dir, token)
+            lap("clone")
+            runner = Runner(repo_dir)
             log("installing dependencies and running baseline tests")
-            before = await asyncio.to_thread(execute, repo_dir)
+            before = await asyncio.to_thread(runner.run)
+            lap("baseline_tests")
             store.write_field(run_id, "baseline_tests", before.output)
 
             failing = {f.split("::")[0] for f in before.failures}
             coder = Conversation(
-                build_coder(repo_dir, failing), max_llm_calls=MAX_CODER_CALLS, log=log
+                build_coder(runner, failing), max_llm_calls=MAX_CODER_CALLS, log=logger
             )
             message = _issue_text(issue)
             if before.failures:
@@ -146,23 +168,30 @@ async def run_pipeline(run_id: str, issue: dict, dry_run: bool = False) -> dict:
                 )
             rounds = []
             status = "failed_tests"
+            logger.debug("baseline tests:\n%s", before.output)
             for number in range(1, MAX_ROUNDS + 1):
                 log(f"round {number}/{MAX_ROUNDS}: coding")
                 try:
                     summary = await coder.send(message)
                 except LlmCallsLimitExceededError:
                     # Whatever it wrote may still be good, so verify it.
-                    log(f"round {number}: coder hit the call limit")
+                    logger.warning(f"round {number}: coder hit the call limit")
                     summary = "Stopped at the model call limit."
+                count("coder", coder)
+                lap("coder")
                 # Rewriting a test that already failed is never part of the job.
                 restored = workspace.restore(repo_dir, failing)
                 if restored:
-                    log(f"round {number}: undid edits to failing tests {restored}")
+                    logger.warning(f"round {number}: undid edits to failing tests {restored}")
                 changed = workspace.changed_files(repo_dir)
                 if not changed and summary.lstrip().startswith("NO_CHANGE"):
                     store.write_field(run_id, "reason", summary)
                     return finish("no_change")
-                after = await asyncio.to_thread(execute, repo_dir)
+                after = await asyncio.to_thread(runner.run)
+                stats["tests"] = {"runs": runner.runs, "cached": runner.hits}
+                lap("tests")
+                logger.debug("round %d tests:\n%s", number, after.output)
+                logger.debug("round %d diff:\n%s", number, workspace.diff(repo_dir))
                 problem = find_removals(workspace.diff(repo_dir)) or find_problem(before, after, changed)
                 record = {"round": number, "changed": changed, "tests": after.output[-5000:],
                           "diff": workspace.diff(repo_dir)[:MAX_STORED // MAX_ROUNDS // 2]}
@@ -170,14 +199,14 @@ async def run_pipeline(run_id: str, issue: dict, dry_run: bool = False) -> dict:
                 if problem:
                     record["problem"] = problem
                     store.write_field(run_id, "rounds", rounds)
-                    log(f"round {number}: not verified, {problem.splitlines()[0]}")
+                    logger.warning(f"round {number}: not verified, {problem.splitlines()[0]}")
                     status = "failed_tests"
                     message = f"Verification failed, fix it.\n\n{problem}"
                     continue
 
                 store.write_field(run_id, "rounds", rounds)
                 log(f"round {number}: tests verified, reviewing")
-                reviewer = Conversation(build_reviewer(repo_dir), max_llm_calls=15, log=log)
+                reviewer = Conversation(build_reviewer(repo_dir), max_llm_calls=15, log=logger)
                 try:
                     review = Review.model_validate_json(await reviewer.send(
                         review_message(issue, repo_dir, after.output)
@@ -187,6 +216,8 @@ async def run_pipeline(run_id: str, issue: dict, dry_run: bool = False) -> dict:
                         verdict="REQUEST_CHANGES",
                         feedback="The review did not finish. Recheck the diff against the issue.",
                     )
+                count("reviewer", reviewer)
+                lap("review")
                 record["review"] = review.model_dump()
                 store.write_field(run_id, "rounds", rounds)
                 log(f"round {number}: {review.verdict}")
@@ -200,21 +231,28 @@ async def run_pipeline(run_id: str, issue: dict, dry_run: bool = False) -> dict:
             diff = workspace.diff(repo_dir)
             store.write_field(run_id, "diff", diff[:MAX_STORED])
             log("writing the pull request description")
-            body = await Conversation(build_writer()).send(
+            writer = Conversation(build_writer())
+            body = await writer.send(
                 f"{_issue_text(issue)}\n\n--- Engineer's summary ---\n{summary}\n\n"
                 f"--- Review ---\n{json.dumps(review.model_dump())}\n\n"
                 f"--- Test output ---\n{after.output}\n\n--- Diff ---\n{diff[:MAX_STORED]}"
             )
             store.write_field(run_id, "pr_body", body)
+            count("writer", writer)
+            lap("writer")
 
             if dry_run:
                 return finish("dry_run")
             log("pushing branch and opening the pull request")
             result = await asyncio.to_thread(publish, repo_dir, issue, body, run_id, token)
             store.write_field(run_id, "deploy_output", result)
+            lap("publish")
             log(f"opened {result['pr_url']}")
             return finish("completed")
     except Exception as e:
+        logger.exception("run failed")
         store.write_field(run_id, "error", str(e))
         finish("failed")
         raise
+    finally:
+        logs.close(logger)

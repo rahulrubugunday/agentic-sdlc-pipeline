@@ -10,6 +10,7 @@ import re
 import sys
 import uuid
 
+from app import logs
 from app.config import check_model_credentials, github_token
 
 
@@ -27,7 +28,8 @@ def _run(target: str, dry_run: bool) -> int:
     repo, number = parse_target(target)
     check_model_credentials()
     issue = fetch_issue(repo, number, github_token())
-    result = asyncio.run(run_pipeline(f"local-{uuid.uuid4().hex[:8]}", issue, dry_run=dry_run))
+    run_id = f"local-{uuid.uuid4().hex[:8]}"
+    result = asyncio.run(run_pipeline(run_id, issue, dry_run=dry_run))
 
     status = result["status"]
     if status == "completed":
@@ -38,6 +40,7 @@ def _run(target: str, dry_run: bool) -> int:
     elif status == "no_change":
         print(result["reason"])
     print(f"Run {result['run_id']}: {status}")
+    print(f"Full log: {logs.log_path(run_id)}")
     return 0 if status in ("completed", "dry_run", "no_change") else 1
 
 

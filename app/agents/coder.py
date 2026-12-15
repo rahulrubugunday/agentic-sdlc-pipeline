@@ -3,7 +3,6 @@ import asyncio
 from google.adk.agents import LlmAgent
 
 from app.agents.common import make_model
-from app.sandbox.executor import execute
 from app.tools.workspace import file_tools
 
 INSTRUCTION = """\
@@ -35,11 +34,11 @@ alternatives you rejected, and any risk a reviewer should know about.
 """
 
 
-def build_coder(repo_dir: str, hidden_tests: set[str]) -> LlmAgent:
+def build_coder(runner, hidden_tests: set[str]) -> LlmAgent:
     async def run_tests() -> dict:
         """Run the repository's test suite against your current changes."""
         try:
-            result = await asyncio.to_thread(execute, repo_dir, ignore=hidden_tests)
+            result = await asyncio.to_thread(runner.run, hidden_tests)
         except RuntimeError as e:
             return {"error": str(e)}
         return {"returncode": result.returncode, "output": result.output}
@@ -48,5 +47,5 @@ def build_coder(repo_dir: str, hidden_tests: set[str]) -> LlmAgent:
         name="coder",
         model=make_model("CODE_AGENT_MODEL"),
         instruction=INSTRUCTION,
-        tools=[*file_tools(repo_dir), run_tests],
+        tools=[*file_tools(runner.repo_dir), run_tests],
     )

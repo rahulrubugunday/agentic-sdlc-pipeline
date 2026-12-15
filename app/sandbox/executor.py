@@ -85,6 +85,28 @@ def _python_for(repo: str, home: str) -> str:
     return python
 
 
+class Runner:
+    """execute() for one repo, remembering results by exact tree content, so
+    an unchanged tree is never tested twice."""
+
+    def __init__(self, repo_dir: str):
+        self.repo_dir = repo_dir
+        self.runs = 0
+        self.hits = 0
+        self._cache = {}
+
+    def run(self, ignore=()) -> ExecutionResult:
+        from app.tools.workspace import tree_id  # avoids a cycle at import time
+
+        key = (tree_id(self.repo_dir), frozenset(ignore))
+        if key in self._cache:
+            self.hits += 1
+        else:
+            self.runs += 1
+            self._cache[key] = execute(self.repo_dir, ignore=ignore)
+        return self._cache[key]
+
+
 def execute(repo_dir: str, timeout: int = TEST_TIMEOUT, ignore=()) -> ExecutionResult:
     """Runs pytest over a copy of repo_dir, skipping the files in `ignore`."""
     with tempfile.TemporaryDirectory() as tmp:
