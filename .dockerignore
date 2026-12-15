@@ -2,9 +2,7 @@
 # `gcloud run deploy --source .` uploads to Cloud Build.
 .env
 .github-mcp.env
-.github-mcp.env.example
 .env.example
-.mcp.json
 .git/
 .gitignore
 .dockerignore
@@ -17,3 +15,5 @@ venv/
 README.md
 SETUP.md
 CLAUDE.md
+tests/
+docs/

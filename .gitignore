@@ -6,3 +6,5 @@ __pycache__/
 .run_store/
 .claude/settings.local.json
 CLAUDE.md
+*.egg-info/
+build/

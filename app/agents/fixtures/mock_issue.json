@@ -1,8 +1,0 @@
-{
-  "issue_number": 1,
-  "issue_title": "Cache the candidate profile embedding instead of recomputing it every /analyze call",
-  "issue_body": "Right now `score_jobs` in `tools/scorer.py` reads `data/profile.txt` and calls `_get_embedding` on the full profile text on every single call to `/analyze`, even though the profile rarely changes between runs.\n\nThis is called out as a known limitation in the README: \"The candidate profile embedding is recomputed on every call rather than cached.\"\n\nCache the profile embedding so it's computed once and reused across calls, and only recomputed if `data/profile.txt` changes (e.g. compare mtime or hash). Job embeddings should still be computed fresh per job since those change every run.",
-  "issue_url": "https://github.com/rahulrubugunday/sdlc-agent-demo/issues/1",
-  "repo_full_name": "rahulrubugunday/sdlc-agent-demo",
-  "repo_clone_url": "https://github.com/rahulrubugunday/sdlc-agent-demo.git"
-}

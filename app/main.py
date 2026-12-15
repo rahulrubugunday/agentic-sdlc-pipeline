@@ -4,13 +4,10 @@ import os
 import uuid
 from datetime import datetime, timezone
 
-from dotenv import load_dotenv
 from fastapi import BackgroundTasks, FastAPI, HTTPException, Request
 
 from app.pipeline.orchestrator import run_pipeline
 from app.pipeline.run_store import get_run_store
-
-load_dotenv()
 
 app = FastAPI()
 

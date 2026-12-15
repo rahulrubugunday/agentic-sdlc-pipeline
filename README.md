@@ -1,137 +1,64 @@
 # Agentic SDLC Pipeline
 
-Label a GitHub issue `agent-ready`. Seven agents and a deploy step take it from
-there with no manual steps in between: reads the repo, writes a spec,
-proposes a design, implements it, tests it, reviews it, documents it, and
-opens a pull request linked back to the original issue.
+Turns a GitHub issue into a tested, reviewed, documented pull request.
 
-Built for Google's All Things Agentic hackathon, Taskmaster track (event
-driven, autonomous routing across systems).
+```bash
+pip install -e .
+cp .env.example .env        # add your model key
+sdlc run owner/repo#12
+```
+
+Full instructions, including the webhook and Cloud Run, are in [SETUP.md](SETUP.md).
 
 ## How it works
 
-A GitHub webhook fires on the `labeled` event. The receiver verifies
-GitHub's HMAC signature, filters for the `agent-ready` label, and hands
-off to the agent pipeline. Each agent's output is written to a shared run
-record as it completes, so the full history of a run, every intermediate
-decision, every test result, is inspectable after the fact.
-
 ```mermaid
 flowchart TD
-    issue["GitHub issue labeled agent-ready"] --> webhook["POST /webhook/github"]
-    webhook --> ctx["Context Agent"]
-    ctx --> req["Requirements Agent"]
-    req --> design["Design Agent"]
-    design --> code["Code Agent"]
-    code --> sandboxCheck{"Own unit tests pass?"}
-    sandboxCheck -- "no, regenerate" --> code
-    sandboxCheck -- yes --> test["Test Agent"]
-    test --> healCheck{"Test files run cleanly?"}
-    healCheck -- "no, fix the test file" --> test
-    healCheck -- yes --> review["Review Agent"]
+    issue["GitHub issue"] --> base["Clone and run existing tests"]
+    base --> code["Coder agent: explore, edit, test"]
+    code --> verify{"Tests added and nothing newly broken?"}
+    verify -- no --> code
+    verify -- yes --> review["Reviewer agent: issue, diff, test output"]
     review -- REQUEST_CHANGES --> code
-    review -- APPROVE --> doc["Documentor Agent"]
-    doc --> deploy["Deploy step (plain code)"]
-    deploy --> pr["Pull request opened, linked to issue"]
+    review -- APPROVE --> pr["Write description, open pull request"]
 ```
 
-Three feedback loops keep this from being a straight line:
+1. Agents do the judgment work: coding, review, the PR description.
+2. Plain code does everything predictable: cloning, verification, git, GitHub.
+3. A run gets up to 3 rounds. If none is approved, no PR is opened.
+4. If the repo already does what the issue asks, the run says so and stops.
 
-1. **Code Agent self-loop.** It writes an implementation, writes its own
-   unit tests, runs them in a subprocess sandbox, and regenerates on
-   failure before ever handing off.
-2. **Test Agent self-heal.** Test Agent's regression and end to end
-   suites can themselves contain authoring bugs (a syntax error, a bad
-   import). Review Agent can only judge test *results*, it has no path to
-   send a broken test *file* back to Test Agent, so a collection error is
-   caught and fixed at the source before Review Agent ever sees it. A
-   genuine failing assertion is left alone, that's real signal Review
-   Agent still needs to judge.
-3. **Review to Code.** Review Agent critiques the diff and the test
-   results together, since a failing test can mean the product code is
-   wrong or the test itself is wrong. On `REQUEST_CHANGES` it sends
-   specific feedback back to Code Agent, which re-enters its own
-   self-loop.
+Built with Google ADK and Gemini 3.5, with Cloud Run and Firestore as the
+cloud deployment target.
 
-## Tech stack
-
-- **Google Agent Development Kit (ADK):** each of the seven agents is an
-  ADK `LlmAgent`. The orchestrator is a sequential async Python function.
-- **Gemini 3.5 flash-lite:** the default for every agent, overridable per
-  agent through an env var (for example `REVIEW_AGENT_MODEL`). The cloud
-  deployment used Vertex AI.
-- **GitHub MCP server:** repo search and read for the Context, Design,
-  Code and Test agents.
-- **Deploy step:** plain git and one GitHub REST call
-  (`app/pipeline/deployer.py`).
-- **Cloud Run and Firestore:** the cloud deployment target. Runs are
-  stored in the `pipeline_runs` collection. Locally they are JSON files.
-
-## Example pull requests
-
-Opened by the pipeline on a public repo:
-
-- [Theme toggle](https://github.com/rahulrubugunday/agentic-job-tracker/pull/8)
-- [Resume upload and parsing](https://github.com/rahulrubugunday/agentic-job-tracker/pull/10)
-- [UI header](https://github.com/rahulrubugunday/agentic-job-tracker/pull/12)
-
-## Known limitations
-
-- The pipeline has no automated tests or evals of its own, and no CI.
-- Generated code runs in a subprocess inside the service container and
-  inherits its environment, including secrets. Do not point it at
-  untrusted issues.
-- Review Agent can approve even when generated test suites fail.
-- Webhook dedupe is held in memory, per instance.
-- Sandbox dependencies (`sandbox-requirements.txt`) are specific to one
-  target repo.
-
-## Roadmap
-
-- Isolated per-run execution sandbox, swapped in behind
-  `execute(files, tests)` in `app/sandbox/executor.py`.
-- A stronger model for the Design and Review agents.
-
-## Running locally
-
-See [SETUP.md](SETUP.md) for the full walkthrough (no GCP required to
-start). Short version:
-
-```bash
-pip install -r requirements.txt
-./scripts/setup.sh      # scaffolds .env and .github-mcp.env for you
-uvicorn app.main:app --reload --port 8080
-```
-
-Trigger a run against a real issue with:
-
-```bash
-python3 -m app.pipeline.run_full_pipeline --repo owner/repo --issue N
-```
-
-or inspect any run's state directly: `GET /runs/{run_id}`.
-
-Each agent also has a standalone runner for testing it in isolation
-against fixed fixtures, e.g.:
-
-```bash
-GOOGLE_API_KEY=... python3 -m app.agents.run_context_agent
-```
-
-## Repo layout
+## Layout
 
 ```
 app/
-  main.py              FastAPI webhook receiver
-  agents/              One file per agent, plus a standalone run_*.py
-                        tester and fixtures for each
-  pipeline/
-    orchestrator.py     Runs the agents and all three feedback loops
-    run_store.py        Run state (local JSON or Firestore)
-    deployer.py         Branch, commit, push, open the PR
-  sandbox/
-    executor.py         execute(files, tests) -> results, the subprocess
-                         sandbox boundary
-scripts/
-  setup.sh             Scaffolds .env and .github-mcp.env, see SETUP.md
+  cli.py          sdlc run, sdlc serve
+  main.py         webhook receiver
+  agents/         coder, reviewer, writer
+  tools/          clone, diff and the file tools agents use
+  sandbox/        runs the target repo's tests
+  pipeline/       orchestrator, PR publishing, run state
+tests/            offline tests for the pipeline itself
 ```
+
+## Known limitations
+
+1. The sandbox is not a security boundary. Secrets are removed from the
+   environment, but generated code and installed packages run as your user
+   and can read your files. Only run issues you trust.
+2. Only Python repos with pytest.
+3. Changing the target repo's dependency files rebuilds its environment
+   from scratch, which is slow for heavy stacks.
+4. Runs live inside the web server process, so a restart loses them.
+5. Success rate has not been measured on a set of issues yet.
+
+## Example pull requests
+
+Opened by the earlier seven agent version of this pipeline:
+
+1. [Theme toggle](https://github.com/rahulrubugunday/agentic-job-tracker/pull/8)
+2. [Resume upload and parsing](https://github.com/rahulrubugunday/agentic-job-tracker/pull/10)
+3. [UI header](https://github.com/rahulrubugunday/agentic-job-tracker/pull/12)

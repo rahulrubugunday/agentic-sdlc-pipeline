@@ -1,123 +1,109 @@
-"""Subprocess execution sandbox for running generated code against tests.
+"""Runs a target repo's tests in a throwaway copy, with that repo's own
+dependencies and without the pipeline's secrets.
 
-Per CLAUDE.md: subprocess is the Phase 2-10 execution boundary, not an
-isolated Cloud Run job per run. That's the better production architecture
-but is infra plumbing this timeline doesn't have room for. This module is
-the swap point: everything upstream calls execute(), so replacing the
-subprocess body with a Cloud Run job dispatch later doesn't touch callers.
+Each distinct set of dependency files gets its own cached virtualenv.
+
+This is NOT a security boundary: the code still runs as your user and can
+read files by absolute path or use the network. An isolated job per run is
+the real fix, and execute() is where it would plug in.
 """
 
+import hashlib
 import os
+import re
 import shutil
 import subprocess
+import sys
 import tempfile
 from dataclasses import dataclass
 
-
-PIP_INSTALL_TIMEOUT = 180
+CACHE_DIR = os.environ.get("SDLC_CACHE_DIR") or os.path.expanduser("~/.cache/sdlc")
+INSTALL_TIMEOUT = 900
+TEST_TIMEOUT = 300
+MAX_OUTPUT = 20_000
+NO_TESTS = 5  # pytest's exit code when it collects nothing
 
 
 @dataclass
 class ExecutionResult:
-    passed: bool
     returncode: int
-    stdout: str
-    stderr: str
+    output: str
+    failures: frozenset
+
+    @property
+    def passed(self) -> bool:
+        return self.returncode == 0
 
 
-def _requirement_names(path: str) -> set[str]:
-    names = set()
-    if not os.path.isfile(path):
-        return names
-    for line in open(path):
-        line = line.split("#", 1)[0].strip()
-        if not line or line.startswith("-"):
-            continue
-        # "pkg==1.2", "pkg>=1", "pkg[extra]", bare "pkg"
-        for sep in ("==", ">=", "<=", "~=", "!=", ">", "<", "["):
-            if sep in line:
-                line = line.split(sep, 1)[0]
-        names.add(line.strip().lower().replace("_", "-"))
-    return names
+def _clean_env(home: str) -> dict:
+    return {
+        "PATH": os.environ.get("PATH", os.defpath),
+        "HOME": home,
+        "LANG": "C.UTF-8",
+        "PIP_CACHE_DIR": os.path.join(CACHE_DIR, "pip"),
+    }
 
 
-def _install_new_requirements(tmp: str, base_dir: str | None) -> None:
-    """Best effort, never raises. Install only the packages Code Agent
-    ADDED to requirements.txt (its version in `tmp` minus the repo's
-    original in `base_dir`), not the repo's whole frozen env.
+def _dependency_files(repo: str) -> list[str]:
+    """.sdlc-requirements.txt lets a repo override what gets installed,
+    for example when its frozen requirements are too heavy."""
+    for names in ([".sdlc-requirements.txt"], ["requirements.txt", "requirements-dev.txt"],
+                  ["pyproject.toml"]):
+        found = [n for n in names if os.path.isfile(os.path.join(repo, n))]
+        if found:
+            return found
+    return []
 
-    Installing the full pinned requirements of a real repo (an embeddings
-    / LangGraph app pulls torch-class weight) is slow, OOMs a 2-4 GiB
-    container, and mostly duplicates what the pipeline image already has.
-    The generated change only needs whatever new library it introduced
-    (pypdf, ...). --no-deps so pip's resolver never fights the image's
-    own pins.
-    """
-    tmp_req = os.path.join(tmp, "requirements.txt")
-    if not os.path.isfile(tmp_req):
-        return
-    base_req = os.path.join(base_dir, "requirements.txt") if base_dir else None
-    added = _requirement_names(tmp_req) - _requirement_names(base_req or "")
-    if not added:
-        return
-    try:
-        subprocess.run(
-            ["python3", "-m", "pip", "install", "--quiet", "--no-input",
-             "--no-deps", *sorted(added)],
-            capture_output=True, text=True, timeout=PIP_INSTALL_TIMEOUT,
+
+def _python_for(repo: str, home: str) -> str:
+    files = _dependency_files(repo)
+    digest = hashlib.sha256(sys.version.encode())
+    for name in files:
+        with open(os.path.join(repo, name), "rb") as f:
+            digest.update(name.encode() + f.read())
+    venv = os.path.join(CACHE_DIR, "venvs", digest.hexdigest()[:16])
+    python = os.path.join(venv, "bin", "python")
+    ready = os.path.join(venv, ".ready")
+    if os.path.isfile(ready):
+        return python
+
+    shutil.rmtree(venv, ignore_errors=True)
+    subprocess.run([sys.executable, "-m", "venv", venv], check=True, capture_output=True)
+    args = ["pytest"]
+    for name in files:
+        args += ["."] if name == "pyproject.toml" else ["-r", name]
+    proc = subprocess.run(
+        [python, "-m", "pip", "install", "--quiet", "--no-input", *args],
+        cwd=repo, env=_clean_env(home), capture_output=True, text=True,
+        timeout=INSTALL_TIMEOUT,
+    )
+    if proc.returncode != 0:
+        raise RuntimeError(
+            f"Could not install the target repo's dependencies:\n{proc.stderr[-3000:]}"
         )
-    except (subprocess.SubprocessError, OSError):
-        pass
+    open(ready, "w").close()
+    return python
 
 
-def execute(
-    files: dict[str, str],
-    tests: dict[str, str],
-    base_dir: str | None = None,
-    timeout: int = 60,
-) -> ExecutionResult:
-    """Writes files and tests into a fresh temp dir (seeded from base_dir if
-    given), installs any newly-added third-party requirements, and runs
-    pytest against the test files there.
-
-    files: relative path -> full file content, the code under test.
-    tests: relative path -> full file content, the test files to run.
-    base_dir: optional directory to copy in first, e.g. a repo mirror, so
-        files/tests can reference modules that weren't themselves changed.
-    """
+def execute(repo_dir: str, timeout: int = TEST_TIMEOUT) -> ExecutionResult:
+    """Runs pytest over a copy of repo_dir."""
     with tempfile.TemporaryDirectory() as tmp:
-        if base_dir and os.path.isdir(base_dir):
-            shutil.copytree(base_dir, tmp, dirs_exist_ok=True)
-
-        for rel_path, content in {**files, **tests}.items():
-            full_path = os.path.join(tmp, rel_path)
-            os.makedirs(os.path.dirname(full_path), exist_ok=True)
-            with open(full_path, "w") as f:
-                f.write(content)
-
-        _install_new_requirements(tmp, base_dir)
-
-        test_paths = [os.path.join(tmp, rel_path) for rel_path in tests]
-
+        work, home = os.path.join(tmp, "repo"), os.path.join(tmp, "home")
+        os.mkdir(home)
+        shutil.copytree(repo_dir, work, symlinks=True, ignore=shutil.ignore_patterns(".git"))
+        python = _python_for(work, home)
+        env = _clean_env(home)
+        # The copy must win over any installed build of the same package.
+        env["PYTHONPATH"] = os.pathsep.join([work, os.path.join(work, "src")])
         try:
             proc = subprocess.run(
-                ["python3", "-m", "pytest", "-q", *test_paths],
-                cwd=tmp,
-                capture_output=True,
-                text=True,
-                timeout=timeout,
+                [python, "-m", "pytest", "-q", "-rfE", "-p", "no:cacheprovider",
+                 # One broken test file must not stop the rest from running.
+                 "--continue-on-collection-errors"],
+                cwd=work, env=env, capture_output=True, text=True, timeout=timeout,
             )
-        except subprocess.TimeoutExpired as e:
-            return ExecutionResult(
-                passed=False,
-                returncode=-1,
-                stdout=(e.stdout or ""),
-                stderr=f"Execution timed out after {timeout}s",
-            )
-
-        return ExecutionResult(
-            passed=proc.returncode == 0,
-            returncode=proc.returncode,
-            stdout=proc.stdout,
-            stderr=proc.stderr,
-        )
+        except subprocess.TimeoutExpired:
+            return ExecutionResult(-1, f"Tests timed out after {timeout}s", frozenset())
+        output = (proc.stdout + proc.stderr)[-MAX_OUTPUT:]
+        failures = re.findall(r"^(?:FAILED|ERROR) (\S+)", proc.stdout, re.MULTILINE)
+        return ExecutionResult(proc.returncode, output, frozenset(failures))
