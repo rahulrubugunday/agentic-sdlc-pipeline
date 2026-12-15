@@ -80,6 +80,24 @@ def find_removals(diff: str) -> str | None:
     return None
 
 
+def review_message(issue: dict, repo_dir: str, test_output: str) -> str:
+    """Everything the reviewer usually goes looking for, up front."""
+    files = workspace.git(["ls-files"], cwd=repo_dir).splitlines()[:workspace.MAX_LISTED]
+    changed = []
+    for path in workspace.changed_files(repo_dir):
+        full = workspace.resolve(repo_dir, path)
+        if os.path.isfile(full):
+            with open(full, errors="replace") as f:
+                changed.append(f"--- {path} after the change ---\n{f.read()[:8000]}")
+    return "\n\n".join([
+        _issue_text(issue),
+        "--- Files in the repository ---\n" + "\n".join(files),
+        "--- Diff ---\n" + workspace.diff(repo_dir),
+        *changed,
+        "--- Test output ---\n" + test_output,
+    ])
+
+
 def _issue_text(issue: dict) -> str:
     return (
         f"Repository: {issue['repo_full_name']}\n"
@@ -159,11 +177,10 @@ async def run_pipeline(run_id: str, issue: dict, dry_run: bool = False) -> dict:
 
                 store.write_field(run_id, "rounds", rounds)
                 log(f"round {number}: tests verified, reviewing")
-                reviewer = Conversation(build_reviewer(repo_dir), max_llm_calls=25, log=log)
+                reviewer = Conversation(build_reviewer(repo_dir), max_llm_calls=15, log=log)
                 try:
                     review = Review.model_validate_json(await reviewer.send(
-                        f"{_issue_text(issue)}\n\n--- Diff ---\n{workspace.diff(repo_dir)}\n\n"
-                        f"--- Test output ---\n{after.output}"
+                        review_message(issue, repo_dir, after.output)
                     ))
                 except LlmCallsLimitExceededError:
                     review = Review(
