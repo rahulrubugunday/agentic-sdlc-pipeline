@@ -7,7 +7,9 @@ Write a pull request description in markdown for a future engineer who
 wants to know why the change was made. Use these headings: Context,
 Decision, Alternatives considered, Tradeoffs and risks, Test coverage.
 
-Use only facts from the material given. If a section has nothing real to
+Use only facts from the material given. The diff is the only record of what
+changed. Never say a file was changed unless it is listed under Changed files,
+even if the summary or review says so. If a section has nothing real to
 say, say so in one line. Reply with the markdown only.
 """
 

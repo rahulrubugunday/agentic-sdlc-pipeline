@@ -16,7 +16,7 @@ WEBHOOK_SECRET = os.environ["GITHUB_WEBHOOK_SECRET"]
 # GitHub sometimes delivers the same `labeled` event 2-3 times within a
 # second. Without this, each delivery starts its own pipeline run and
 # they contend (shared Gemini quota, concurrent MCP subprocess spawns).
-# In-process only: the burst lands on one Cloud Run instance, and a
+# In-process only: one server handles the burst, and a
 # process restart clearing the set is harmless.
 _active_issue_runs: set[tuple[str, int]] = set()
 
@@ -35,10 +35,6 @@ def verify_signature(payload: bytes, sig_header: str) -> bool:
     return hmac.compare_digest(f"sha256={expected}", sig_header)
 
 
-# Cloud Run's frontend edge-cached a 404 for /healthz during the first
-# deploy's propagation window and never let go, so also answer on / and
-# /health. All three are the same liveness check.
-@app.get("/")
 @app.get("/health")
 @app.get("/healthz")
 async def healthz():

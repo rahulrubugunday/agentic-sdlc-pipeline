@@ -64,7 +64,8 @@ def _python_for(repo: str, home: str) -> str:
     venv = os.path.join(CACHE_DIR, "venvs", digest.hexdigest()[:16])
     python = os.path.join(venv, "bin", "python")
     ready = os.path.join(venv, ".ready")
-    if os.path.isfile(ready):
+    # The interpreter a cached venv links to can disappear, so check it too.
+    if os.path.isfile(ready) and os.path.exists(python):
         return python
 
     shutil.rmtree(venv, ignore_errors=True)
@@ -91,18 +92,13 @@ class Runner:
 
     def __init__(self, repo_dir: str):
         self.repo_dir = repo_dir
-        self.runs = 0
-        self.hits = 0
         self._cache = {}
 
     def run(self, ignore=()) -> ExecutionResult:
         from app.tools.workspace import tree_id  # avoids a cycle at import time
 
         key = (tree_id(self.repo_dir), frozenset(ignore))
-        if key in self._cache:
-            self.hits += 1
-        else:
-            self.runs += 1
+        if key not in self._cache:
             self._cache[key] = execute(self.repo_dir, ignore=ignore)
         return self._cache[key]
 

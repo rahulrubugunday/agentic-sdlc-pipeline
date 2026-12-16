@@ -8,7 +8,7 @@ cp .env.example .env        # add your model key
 sdlc run owner/repo#12
 ```
 
-Full instructions, including the webhook and Cloud Run, are in [SETUP.md](SETUP.md).
+Full instructions, including the webhook, are in [SETUP.md](SETUP.md).
 
 ## How it works
 
@@ -28,8 +28,7 @@ flowchart TD
 3. A run gets up to 3 rounds. If none is approved, no PR is opened.
 4. If the repo already does what the issue asks, the run says so and stops.
 
-Built with Google ADK and Gemini 3.5, with Cloud Run and Firestore as the
-cloud deployment target.
+Built with Google ADK and Gemini 3.5.
 
 ## Layout
 

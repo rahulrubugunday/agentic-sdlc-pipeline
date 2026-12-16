@@ -6,7 +6,6 @@ import json
 
 import pytest
 
-from app import logs
 from app.pipeline import orchestrator
 from app.sandbox.executor import ExecutionResult, execute
 from app.tools import workspace
@@ -66,23 +65,11 @@ def test_unchanged_tree_is_not_tested_twice(tmp_path, monkeypatch):
     monkeypatch.setattr(executor, "execute", lambda d, ignore=(): calls.append(1) or result(0))
     runner = executor.Runner(str(tmp_path / "repo"))
     runner.run(); runner.run()
-    assert (runner.runs, runner.hits) == (1, 1)
+    assert len(calls) == 1
     (tmp_path / "repo" / "a.py").write_text("y")
     runner.run()
     runner.run(ignore={"t.py"})
-    assert (runner.runs, runner.hits) == (3, 1)
-
-
-def test_run_log_file_has_debug_console_does_not(tmp_path, monkeypatch, capsys):
-    monkeypatch.setattr(logs, "LOG_DIR", str(tmp_path))
-    logger = logs.run_logger("local-abcd1234")
-    logger.info("stage line")
-    logger.debug("detail line")
-    logs.close(logger)
-    text = (tmp_path / "local-abcd1234.log").read_text()
-    assert "stage line" in text and "detail line" in text and "[pipeline abcd1234]" in text
-    out = capsys.readouterr().out
-    assert "stage line" in out and "detail line" not in out
+    assert len(calls) == 3
 
 
 def test_removals_are_rejected():
@@ -123,9 +110,8 @@ def fake_models(repo_holder, verdicts, no_change=False):
     returns the next verdict."""
 
     class Fake:
-        def __init__(self, agent, max_llm_calls=10, log=None):
+        def __init__(self, agent, max_llm_calls=10):
             self.name = agent.name
-            self.tokens = [0, 0]
 
         async def send(self, message):
             if self.name == "coder" and no_change:
@@ -156,7 +142,6 @@ def test_pipeline_review_loop(tmp_path, monkeypatch, verdicts, status):
         make_repo(holder["dir"], {"calc.py": ""})
 
     from app.pipeline.run_store import LocalJSONRunStore
-    monkeypatch.setattr(logs, "LOG_DIR", str(tmp_path / "logs"))
     store = LocalJSONRunStore(str(tmp_path / "runs"))
     monkeypatch.setattr(orchestrator, "get_run_store", lambda: store)
     monkeypatch.setattr(orchestrator, "github_token", lambda: "t")
@@ -170,3 +155,5 @@ def test_pipeline_review_loop(tmp_path, monkeypatch, verdicts, status):
     issue = {"repo_full_name": "o/r", "issue_number": 1, "issue_title": "t", "issue_body": "b"}
     run = asyncio.run(orchestrator.run_pipeline("local-test", issue, dry_run=True))
     assert run["status"] == status
+    assert run["stage"] == {"no_change": "code, round 1", "dry_run": "write",
+                            "failed_review": "review, round 3"}[status]
