@@ -19,6 +19,7 @@ from app.agents.reviewer import Review, build_reviewer
 from app.agents.writer import build_writer
 from app.config import github_token
 from app.pipeline.deployer import publish
+from app.pipeline.progress import Progress
 from app.pipeline.run_store import get_run_store
 from app.sandbox.executor import NO_TESTS, ExecutionResult, Runner
 from app.tools import workspace
@@ -106,7 +107,9 @@ def _issue_text(issue: dict) -> str:
     )
 
 
-async def run_pipeline(run_id: str, issue: dict, dry_run: bool = False) -> dict:
+async def run_pipeline(
+    run_id: str, issue: dict, dry_run: bool = False, live: bool = False
+) -> dict:
     store = get_run_store()
     store.create_run(run_id, {
         "run_id": run_id,
@@ -116,14 +119,16 @@ async def run_pipeline(run_id: str, issue: dict, dry_run: bool = False) -> dict:
         "repo_full_name": issue["repo_full_name"],
     })
 
+    progress = Progress(run_id, MAX_ROUNDS, dry_run=dry_run, live=live)
+
     def stage(name: str) -> None:
-        """Records and prints the stage now running, so the last one is known."""
+        """Records and shows the stage now running, so the last one is known."""
         store.write_field(run_id, "stage", name)
-        print(f"[pipeline {run_id[-8:]}] {name}", flush=True)
+        progress.stage(name)
 
     def finish(status: str) -> dict:
         store.write_field(run_id, "status", status)
-        print(f"[pipeline {run_id[-8:]}] {status}", flush=True)
+        progress.finish(status)
         return store.read_run(run_id)
 
     try:

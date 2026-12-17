@@ -42,7 +42,7 @@ run. Check it at `/runs/{run_id}`.
 
 ## Progress
 
-The console prints each stage as it starts. The run record in
+`sdlc run` shows a checklist of stages. Piped output and `sdlc serve` print\none line per stage instead. The run record in
 `.run_store/<run id>.json` keeps the last one in `stage`.
 
 ## Test the pipeline itself

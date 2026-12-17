@@ -6,9 +6,11 @@
 
 import argparse
 import asyncio
+import logging
 import re
 import sys
 import uuid
+import warnings
 
 from app.config import check_model_credentials, github_token
 
@@ -28,7 +30,12 @@ def _run(target: str, dry_run: bool) -> int:
     check_model_credentials()
     issue = fetch_issue(repo, number, github_token())
     run_id = f"local-{uuid.uuid4().hex[:8]}"
-    result = asyncio.run(run_pipeline(run_id, issue, dry_run=dry_run))
+    live = sys.stdout.isatty()
+    if live:
+        # Library warnings would push the checklist out of place.
+        warnings.filterwarnings("ignore", message=r".*\[EXPERIMENTAL\]")
+        logging.getLogger("google_genai").setLevel(logging.ERROR)
+    result = asyncio.run(run_pipeline(run_id, issue, dry_run=dry_run, live=live))
 
     status = result["status"]
     if status == "completed":

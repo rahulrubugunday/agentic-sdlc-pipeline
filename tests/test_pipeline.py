@@ -7,6 +7,7 @@ import json
 import pytest
 
 from app.pipeline import orchestrator
+from app.pipeline.progress import Progress
 from app.sandbox.executor import ExecutionResult, execute
 from app.tools import workspace
 
@@ -70,6 +71,17 @@ def test_unchanged_tree_is_not_tested_twice(tmp_path, monkeypatch):
     runner.run()
     runner.run(ignore={"t.py"})
     assert len(calls) == 3
+
+
+def test_checklist_marks_the_failed_step(capsys):
+    progress = Progress("local-abcd1234", 3, dry_run=True, live=True)
+    for name in ("clone", "baseline_tests", "code, round 2"):
+        progress.stage(name)
+    capsys.readouterr()
+    progress.finish("failed_tests")
+    out = capsys.readouterr().out
+    assert "✓ Baseline tests\n✗ Build (round 2 of 3): code\n○ Write description\n" in out
+    assert "pull request" not in out
 
 
 def test_removals_are_rejected():
